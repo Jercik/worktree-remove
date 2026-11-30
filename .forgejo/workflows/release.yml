@@ -252,17 +252,18 @@ jobs:
         run: pnpm install --frozen-lockfile --ignore-scripts
 
       - name: Release
+        id: release
         env:
           NPM_PUBLISH_REGISTRY: "https://code.j4k.dev/api/packages/j4k-oss/npm/"
         shell: bash
         run: |
           node --input-type=module - <<'EOF'
           import { spawnSync } from "node:child_process";
-          import { readFileSync } from "node:fs";
+          import { appendFileSync, readFileSync } from "node:fs";
 
           const PLAIN_TAG = /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/u;
           const VERSION_LIKE_TAG = /^v[0-9]/u;
-          const HEADER = /^(\w+)(?:\(.*\))?(!)?: /u;
+          const HEADER = /^(\w+)(?:\([^)]*\))?(!)?: /u;
           const BREAKING_FOOTER = /^BREAKING[ -]CHANGE:/mu;
           const LEVELS = ["patch", "minor", "major"];
           const TYPE_LEVELS = { feat: "minor", fix: "patch", perf: "patch" };
@@ -321,8 +322,11 @@ jobs:
             process.exit(1);
           }
 
+          // A first release reads the whole history, which can outgrow spawnSync's 1 MiB default and fail the run with ENOBUFS.
+          const MAX_OUTPUT_BYTES = 1024 * 1024 * 1024;
+
           function run(command, args) {
-            const result = spawnSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+            const result = spawnSync(command, args, { encoding: "utf8", maxBuffer: MAX_OUTPUT_BYTES, stdio: ["ignore", "pipe", "pipe"] });
             if (result.error !== undefined) {
               fail("Could not run " + command + ": " + result.error.message);
             }
@@ -381,39 +385,59 @@ jobs:
           const name = registry === "" ? undefined : JSON.parse(readFileSync("package.json", "utf8")).name;
           const head = git("rev-parse", "HEAD").trim();
 
-          const tipLine = git("ls-remote", "origin", "refs/heads/main").split("\n").map((line) => line.split("\t")).find(([, ref]) => ref === "refs/heads/main");
-          if (tipLine === undefined) {
-            fail("Could not read the tip of main.");
+          function readTip() {
+            const tipLine = git("ls-remote", "origin", "refs/heads/main").split("\n").map((line) => line.split("\t")).find(([, ref]) => ref === "refs/heads/main");
+            if (tipLine === undefined) {
+              fail("Could not read the tip of main.");
+            }
+            return tipLine[0];
           }
-          if (tipLine[0] !== head) {
-            console.log("::notice::Skipping: " + head + " is superseded by " + tipLine[0] + ".");
+
+          function readRemoteTags() {
+            const objects = new Map();
+            for (const line of git("ls-remote", "--tags", "--refs", "origin", "refs/tags/v*").split("\n")) {
+              const [object, ref] = line.split("\t");
+              if (ref === undefined) {
+                continue;
+              }
+              const tag = ref.slice("refs/tags/".length);
+              if (PLAIN_TAG.test(tag)) {
+                objects.set(tag, object);
+              } else if (VERSION_LIKE_TAG.test(tag)) {
+                fail("Tag " + tag + " is not a plain vX.Y.Z tag. The release reads every version-like tag, so rename or delete it.");
+              }
+            }
+            return objects;
+          }
+
+          const tip = readTip();
+          if (tip !== head) {
+            console.log("::notice::Skipping: " + head + " is superseded by " + tip + ".");
             process.exit(0);
           }
 
-          const remoteTagObjects = new Map();
-          for (const line of git("ls-remote", "--tags", "--refs", "origin", "refs/tags/v*").split("\n")) {
-            const [object, ref] = line.split("\t");
-            if (ref === undefined) {
-              continue;
-            }
-            const tag = ref.slice("refs/tags/".length);
-            if (PLAIN_TAG.test(tag)) {
-              remoteTagObjects.set(tag, object);
-            } else if (VERSION_LIKE_TAG.test(tag)) {
-              fail("Tag " + tag + " is not a plain vX.Y.Z tag. The release reads every version-like tag, so rename or delete it.");
-            }
-          }
+          const remoteTagObjects = readRemoteTags();
           const remoteTags = [...remoteTagObjects.keys()].sort((left, right) => compareVersions(parseTag(left), parseTag(right)));
           const highest = remoteTags.at(-1);
 
           if (highest !== undefined) {
             const ancestry = run("git", ["merge-base", "--is-ancestor", checkoutTagCommit(highest), "HEAD"]);
             if (ancestry.status === 1) {
-              fail("The highest release tag " + highest + " is not an ancestor of " + head + ", so the next version cannot be computed from it. Repair it with 'git tag -f -s -m \"<reason>\" " + highest + " <default-branch-ref>' and 'git push --force origin " + highest + "'.");
+              fail("The highest release tag " + highest + " is not an ancestor of " + head + ", so the next version cannot be computed from it. Either main was rewritten or the tag sits on the wrong commit; first find the commit that was released as " + highest + " (the run that tagged it, or the package it published). If main was rewritten, restore a main that contains that commit. If the tag is misplaced, move it to the released commit with 'git tag -f -s -m \"<reason>\" " + highest + " <released-commit>' and 'git push --force origin " + highest + "'.");
             }
             if (ancestry.status !== 0) {
               fail("git merge-base failed: " + ancestry.stderr.trim());
             }
+          }
+
+          const published = registry === "" ? [] : readVersions(registry, name);
+
+          function emitVersion(released) {
+            const output = process.env.GITHUB_OUTPUT;
+            if (output === undefined) {
+              fail("GITHUB_OUTPUT is not set, so the released version cannot reach the later jobs.");
+            }
+            appendFileSync(output, "version=" + released + "\n");
           }
 
           let version;
@@ -423,12 +447,19 @@ jobs:
           }
           if (tagged.length === 1) {
             version = tagged[0].slice(1);
+            if (tagged[0] !== highest) {
+              fail("HEAD carries " + tagged[0] + " but the remote's highest release tag is " + highest + ", so " + tagged[0] + " is not the newest release. Delete " + tagged[0] + " from the remote, or move it to the commit it was released from.");
+            }
             console.log("Release tag " + tagged[0] + " is already at HEAD; computing and tagging nothing.");
-            if (registry !== "" && readVersions(registry, name).includes(version)) {
+            emitVersion(version);
+            if (registry !== "" && published.includes(version)) {
               console.log(name + "@" + version + " is already published; nothing to do.");
               process.exit(0);
             }
           } else {
+            if (registry !== "" && highest !== undefined && !published.includes(highest.slice(1))) {
+              fail(highest + " is tagged but " + name + "@" + highest.slice(1) + " is not on " + registry + ", so its publish never finished and a later commit cannot release above it. Publish it from its own commit: check out " + highest + ", run 'npm version " + highest.slice(1) + " --no-git-tag-version --allow-same-version' and 'npm publish --registry " + registry + "' with the release credentials, then rerun this release.");
+            }
             const base = highest === undefined ? undefined : parseTag(highest);
             const range = highest === undefined ? "HEAD" : "refs/tags/" + highest + "..HEAD";
             const messages = git("log", "--format=%B%x00", range).split("\0").map((message) => message.trim()).filter((message) => message !== "");
@@ -438,7 +469,6 @@ jobs:
               process.exit(0);
             }
             if (highest === undefined && registry !== "") {
-              const published = readVersions(registry, name);
               if (published.length > 0) {
                 fail(name + " has " + published.length + " version(s) on " + registry + " but the remote has no v* tag. Tag the commit of the highest one as vX.Y.Z before releasing.");
               }
@@ -455,11 +485,22 @@ jobs:
           }
           if (tagged.length === 0) {
             const tag = "v" + version;
+            const latestTip = readTip();
+            if (latestTip !== head) {
+              console.log("::notice::Skipping: " + head + " is superseded by " + latestTip + ".");
+              process.exit(0);
+            }
+            const latestTags = readRemoteTags();
+            const changed = [...new Set([...remoteTagObjects.keys(), ...latestTags.keys()])].filter((existing) => remoteTagObjects.get(existing) !== latestTags.get(existing));
+            if (changed.length > 0) {
+              fail("The remote release tags changed while this run computed " + tag + " (" + changed.join(", ") + "), so tagging could place a lower or moved tag. Rerun the release.");
+            }
             git("tag", tag, head);
             git("push", "--dry-run", "origin", "refs/tags/" + tag);
             git("push", "origin", "refs/tags/" + tag);
+            emitVersion(version);
           }
           if (registry !== "") {
-            runLoud("npm", ["publish"]);
+            runLoud("npm", ["publish", "--registry", registry]);
           }
           EOF
