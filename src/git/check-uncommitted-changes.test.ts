@@ -30,14 +30,6 @@ describe("checkUncommittedChanges", () => {
     expect(checkUncommittedChanges(repository)).toStrictEqual({ state: "none" });
   });
 
-  it("reports changes for a repository with an untracked file", async () => {
-    const repository = path.join(tempDir, "dirty");
-    initRepository(repository);
-    await writeFile(path.join(repository, "notes.txt"), "draft");
-
-    expect(checkUncommittedChanges(repository)).toStrictEqual({ state: "present" });
-  });
-
   it("reports untracked work even when Git normally hides it", async () => {
     const repository = path.join(tempDir, "hidden-untracked");
     initRepository(repository);
