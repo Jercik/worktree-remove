@@ -14,11 +14,8 @@ vi.mock("../git/get-worktree-info.js", () => ({
 vi.mock("./resolve-batch-targets.js", () => ({
   resolveBatchTargets: async () => [
     {
-      input: "feature",
       targetPath: "/Users/acme/repo-feature",
       registeredPath: "/Users/acme/repo-feature",
-      registeredWorktree: undefined,
-      isPathInputTarget: false,
       directoryExists: true,
       uncommittedChanges: { state: "none" },
       displayInfo: {

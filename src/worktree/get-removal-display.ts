@@ -4,7 +4,6 @@ import type { WorktreeEntry } from "../git/worktree-entry.js";
 interface RemovalDisplayInput {
   cwd: string;
   targetPath: string;
-  registeredPath: string | undefined;
   registeredWorktree: WorktreeEntry | undefined;
   isPathInputTarget: boolean;
 }
@@ -18,7 +17,7 @@ export interface RemovalDisplayInfo {
 
 export function getRemovalDisplayInfo(input: RemovalDisplayInput): RemovalDisplayInfo {
   let status: string;
-  if (input.registeredPath) {
+  if (input.registeredWorktree) {
     status = "registered worktree";
   } else if (input.isPathInputTarget) {
     status = "unregistered directory";
@@ -27,7 +26,7 @@ export function getRemovalDisplayInfo(input: RemovalDisplayInput): RemovalDispla
   }
 
   const referenceInfo = (() => {
-    if (!input.registeredWorktree || !input.registeredPath) {
+    if (!input.registeredWorktree) {
       return "";
     }
     if (input.registeredWorktree.branch) {

@@ -56,7 +56,6 @@ describe("resolveRemovalTarget through a symlinked directory", () => {
 
     expect(result).toStrictEqual({
       targetPath: path.join(realDirectory, "app-feature"),
-      registeredPath: path.join(realDirectory, "app-feature"),
       registeredWorktree: worktree,
       isPathInputTarget: true,
     });
@@ -87,7 +86,6 @@ describe("resolveRemovalTarget through a symlinked directory", () => {
 
     expect(result).toStrictEqual({
       targetPath: path.join(realDirectory, "shortcut"),
-      registeredPath: undefined,
       registeredWorktree: undefined,
       isPathInputTarget: true,
     });
@@ -135,7 +133,6 @@ describe("resolveRemovalTarget for a name no registered worktree matches", () =>
 
     expect(result).toStrictEqual({
       targetPath: path.join(parentDirectory, "app-left"),
-      registeredPath: undefined,
       registeredWorktree: undefined,
       isPathInputTarget: false,
     });
@@ -168,7 +165,6 @@ describe("resolveRemovalTarget for a name no registered worktree matches", () =>
 
     expect(result).toStrictEqual({
       targetPath: path.join(parentDirectory, "app"),
-      registeredPath: undefined,
       registeredWorktree: undefined,
       isPathInputTarget: false,
     });
@@ -201,7 +197,6 @@ describe("resolveRemovalTarget for a name no registered worktree matches", () =>
 
     expect(result).toStrictEqual({
       targetPath: path.join(parentDirectory, "docs"),
-      registeredPath: undefined,
       registeredWorktree: undefined,
       isPathInputTarget: true,
     });

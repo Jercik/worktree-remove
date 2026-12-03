@@ -18,7 +18,6 @@ interface ResolveRemovalTargetInput {
 
 interface ResolveRemovalTargetResult {
   targetPath: string;
-  registeredPath: string | undefined;
   registeredWorktree: WorktreeEntry | undefined;
   isPathInputTarget: boolean;
 }
@@ -105,7 +104,6 @@ export async function resolveRemovalTarget(
 
   return {
     targetPath: resolvedTargetPath,
-    registeredPath: registeredWorktree?.path,
     registeredWorktree,
     isPathInputTarget,
   };

@@ -27,11 +27,10 @@ const worktreeDetachedNoHead: WorktreeEntry = {
 };
 
 describe("getRemovalDisplayInfo", () => {
-  it("returns registered status when registeredPath is set", () => {
+  it("returns registered status for a registered worktree", () => {
     const result = getRemovalDisplayInfo({
       cwd: "/Users/acme",
       targetPath: "/Users/acme/repo-feature",
-      registeredPath: "/Users/acme/repo-feature",
       registeredWorktree: worktreeWithBranch,
       isPathInputTarget: false,
     });
@@ -43,7 +42,6 @@ describe("getRemovalDisplayInfo", () => {
     const result = getRemovalDisplayInfo({
       cwd: "/Users/acme",
       targetPath: "/Users/acme/some-dir",
-      registeredPath: undefined,
       registeredWorktree: undefined,
       isPathInputTarget: true,
     });
@@ -55,7 +53,6 @@ describe("getRemovalDisplayInfo", () => {
     const result = getRemovalDisplayInfo({
       cwd: "/Users/acme",
       targetPath: "/Users/acme/repo-old",
-      registeredPath: undefined,
       registeredWorktree: undefined,
       isPathInputTarget: false,
     });
@@ -67,7 +64,6 @@ describe("getRemovalDisplayInfo", () => {
     const result = getRemovalDisplayInfo({
       cwd: "/Users/acme",
       targetPath: "/Users/acme/repo-feature",
-      registeredPath: "/Users/acme/repo-feature",
       registeredWorktree: worktreeWithBranch,
       isPathInputTarget: false,
     });
@@ -79,7 +75,6 @@ describe("getRemovalDisplayInfo", () => {
     const result = getRemovalDisplayInfo({
       cwd: "/Users/acme",
       targetPath: "/Users/acme/repo-detached",
-      registeredPath: "/Users/acme/repo-detached",
       registeredWorktree: worktreeDetached,
       isPathInputTarget: false,
     });
@@ -91,7 +86,6 @@ describe("getRemovalDisplayInfo", () => {
     const result = getRemovalDisplayInfo({
       cwd: "/Users/acme",
       targetPath: "/Users/acme/repo-detached",
-      registeredPath: "/Users/acme/repo-detached",
       registeredWorktree: worktreeDetachedNoHead,
       isPathInputTarget: false,
     });
@@ -103,7 +97,6 @@ describe("getRemovalDisplayInfo", () => {
     const result = getRemovalDisplayInfo({
       cwd: "/Users/acme",
       targetPath: "/Users/acme/some-dir",
-      registeredPath: undefined,
       registeredWorktree: undefined,
       isPathInputTarget: true,
     });
@@ -115,7 +108,6 @@ describe("getRemovalDisplayInfo", () => {
     const result = getRemovalDisplayInfo({
       cwd: "/Users/acme",
       targetPath: "/Users/acme/repo-feature",
-      registeredPath: undefined,
       registeredWorktree: undefined,
       isPathInputTarget: true,
     });
@@ -127,7 +119,6 @@ describe("getRemovalDisplayInfo", () => {
     const result = getRemovalDisplayInfo({
       cwd: "/Users/acme",
       targetPath: "/Users/acme/repo-feature",
-      registeredPath: "/Users/acme/repo-feature",
       registeredWorktree: worktreeWithBranch,
       isPathInputTarget: false,
     });
@@ -139,7 +130,6 @@ describe("getRemovalDisplayInfo", () => {
     const result = getRemovalDisplayInfo({
       cwd: "/Users/acme",
       targetPath: "/Users/acme/repo-feature",
-      registeredPath: undefined,
       registeredWorktree: undefined,
       isPathInputTarget: false,
     });

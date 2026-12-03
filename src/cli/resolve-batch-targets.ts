@@ -15,11 +15,8 @@ import type { UncommittedChanges } from "../git/check-uncommitted-changes.js";
 import type { WorktreeEntry } from "../git/worktree-entry.js";
 
 export interface ResolvedTarget {
-  input: string;
   targetPath: string;
   registeredPath: string | undefined;
-  registeredWorktree: WorktreeEntry | undefined;
-  isPathInputTarget: boolean;
   directoryExists: boolean;
   uncommittedChanges: UncommittedChanges;
   displayInfo: RemovalDisplayInfo;
@@ -66,26 +63,21 @@ export async function resolveBatchTargets(input: ResolveBatchInput): Promise<Res
       registeredWorktree: resolvedTarget.registeredWorktree,
     });
 
+    const registeredPath = resolvedTarget.registeredWorktree?.path;
     const directoryExists_ = await directoryExists(resolvedTarget.targetPath);
     const uncommittedChanges: UncommittedChanges =
-      resolvedTarget.registeredPath !== undefined && directoryExists_
-        ? checkUncommittedChanges(resolvedTarget.registeredPath)
+      registeredPath !== undefined && directoryExists_
+        ? checkUncommittedChanges(registeredPath)
         : { state: "none" };
 
     const displayInfo = getRemovalDisplayInfo({
       cwd: input.cwd,
-      targetPath: resolvedTarget.targetPath,
-      registeredPath: resolvedTarget.registeredPath,
-      registeredWorktree: resolvedTarget.registeredWorktree,
-      isPathInputTarget: resolvedTarget.isPathInputTarget,
+      ...resolvedTarget,
     });
 
     resolved.push({
-      input: trimmedInput,
       targetPath: resolvedTarget.targetPath,
-      registeredPath: resolvedTarget.registeredPath,
-      registeredWorktree: resolvedTarget.registeredWorktree,
-      isPathInputTarget: resolvedTarget.isPathInputTarget,
+      registeredPath,
       directoryExists: directoryExists_,
       uncommittedChanges,
       displayInfo,
