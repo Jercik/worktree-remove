@@ -143,18 +143,13 @@ worktree-remove --dry-run feature/login-form feature/signup
 ```
 
 ```bash
-# use an interactive multi-select
+# choose worktrees by branch or path, including paths with spaces
 worktree-remove --interactive
 ```
 
 ```bash
 # remove the worktree you are currently in
 worktree-remove . --yes
-```
-
-```bash
-# pipe a worktree path from git + fzf
-git worktree list --porcelain | rg '^worktree ' | sed 's/^worktree //' | fzf | xargs worktree-remove --yes
 ```
 
 ## Automation Notes
