@@ -143,7 +143,7 @@ worktree-remove --dry-run feature/login-form feature/signup
 ```
 
 ```bash
-# choose worktrees by branch or path, including paths with spaces
+# pick worktrees to remove from a list
 worktree-remove --interactive
 ```
 
