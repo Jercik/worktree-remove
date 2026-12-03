@@ -1,5 +1,5 @@
 import { afterAll, assert, beforeAll, describe, expect, it } from "vitest";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -33,6 +33,15 @@ describe("checkUncommittedChanges", () => {
   it("reports changes for a repository with an untracked file", async () => {
     const repository = path.join(tempDir, "dirty");
     initRepository(repository);
+    await writeFile(path.join(repository, "notes.txt"), "draft");
+
+    expect(checkUncommittedChanges(repository)).toStrictEqual({ state: "present" });
+  });
+
+  it("reports untracked work even when Git normally hides it", async () => {
+    const repository = path.join(tempDir, "hidden-untracked");
+    initRepository(repository);
+    execFileSync("git", ["-C", repository, "config", "status.showUntrackedFiles", "no"]);
     await writeFile(path.join(repository, "notes.txt"), "draft");
 
     expect(checkUncommittedChanges(repository)).toStrictEqual({ state: "present" });
