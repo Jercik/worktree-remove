@@ -26,7 +26,22 @@ Running `worktree-remove`:
 
 ## Install / run
 
-Each release is published only as `@j4k-oss/worktree-remove` on the `code.j4k.dev` registry, which reads anonymously. The unscoped `worktree-remove` on npmjs.org is deprecated and gets no updates.
+### Homebrew
+
+If you already installed `worktree-remove` globally with npm or pnpm, uninstall it with the same package manager before switching. For example, run `npm uninstall -g @j4k-oss/worktree-remove` for the scoped npm package.
+
+```sh
+brew tap j4k-oss/tools https://code.j4k.dev/j4k-oss/homebrew-tools.git
+brew trust --formula j4k-oss/tools/worktree-remove
+brew install j4k-oss/tools/worktree-remove
+worktree-remove --version
+```
+
+Homebrew installs Node.js for you. To upgrade, run `brew update` followed by `brew upgrade j4k-oss/tools/worktree-remove`.
+
+### npm, npx, or pnpm
+
+The npm package is published as `@j4k-oss/worktree-remove` on the `code.j4k.dev` registry, which reads anonymously. The unscoped `worktree-remove` on npmjs.org is deprecated and gets no updates.
 
 Always point the `@j4k-oss` scope at the `code.j4k.dev` registry: without that, `npm` looks on npmjs.org, finds nothing, and fails with a 404. Add this line to `~/.npmrc` once:
 
@@ -171,6 +186,10 @@ directories to the system trash. If that move fails for a registered
 worktree, `--force` (or `--yes` for a single worktree) lets Git delete
 it permanently; without them, removal asks first or fails.
 ```
+
+## After a stable release
+
+Once the npm package is published, follow the [Homebrew tap’s update instructions](https://code.j4k.dev/j4k-oss/homebrew-tools) to update the formula to that version.
 
 ## License
 
