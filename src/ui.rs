@@ -1,0 +1,281 @@
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::io::{self, IsTerminal, Write};
+use std::path::Path;
+use std::process;
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anyhow::{Context, Result, bail};
+use clap::Parser;
+use dialoguer::{MultiSelect, console::Term};
+
+use crate::git::{Repo, Worktree};
+use crate::target::within;
+
+#[derive(Parser)]
+#[command(
+    version,
+    about,
+    args_override_self = true,
+    after_help = "Examples:
+  worktree-remove --interactive
+  worktree-remove feature/login
+  worktree-remove feature/login feature/signup
+  worktree-remove --dry-run feature/login feature/signup
+  worktree-remove --yes feature/login
+
+Notes:
+  Requires git. Override the path with WORKTREE_REMOVE_GIT_PATH.
+  Output is quiet by default; use --verbose or --dry-run for details.
+  If inside a target directory, the process switches to the main worktree before removal.
+  In CI or non-interactive shells, pass --yes or --dry-run."
+)]
+pub(crate) struct Cli {
+    #[arg(
+        value_name = "TARGET",
+        help = "Branch names, worktree paths, or directory names of worktrees to remove"
+    )]
+    pub targets: Vec<OsString>,
+    #[arg(
+        short,
+        long,
+        overrides_with = "no_interactive",
+        help = "Interactively select worktrees to remove"
+    )]
+    pub interactive: bool,
+    #[arg(
+        long,
+        overrides_with = "interactive",
+        help = "Disable all prompts and interactive selection"
+    )]
+    pub no_interactive: bool,
+    #[arg(short, long, help = "Assume yes for all confirmation prompts")]
+    pub yes: bool,
+    #[arg(
+        short,
+        long,
+        help = "Skip safety prompts on failures and uncommitted changes"
+    )]
+    pub force: bool,
+    #[arg(long, help = "Show what would be removed without making changes")]
+    pub dry_run: bool,
+    #[arg(long, help = "Show detailed progress output")]
+    pub verbose: bool,
+    #[arg(long, help = "Suppress non-error output")]
+    pub quiet: bool,
+}
+
+static SELECTING: AtomicBool = AtomicBool::new(false);
+
+fn interrupted() -> ! {
+    static REPORT: Once = Once::new();
+    REPORT.call_once(|| {
+        if SELECTING.load(Ordering::SeqCst) {
+            let _ = Term::stderr().show_cursor();
+        }
+        let _ = writeln!(io::stderr().lock(), "\nInterrupted");
+    });
+    process::exit(130);
+}
+
+#[cfg(unix)]
+pub(crate) fn install_interrupt_handler() -> Result<()> {
+    use nix::sys::termios::{SetArg, tcgetattr, tcsetattr};
+    use signal_hook::{consts::SIGINT, iterator::Signals};
+
+    let terminal_mode = io::stdin()
+        .is_terminal()
+        .then(|| tcgetattr(io::stdin()))
+        .transpose()?;
+    let mut signals = Signals::new([SIGINT]).context("Could not install interrupt handler")?;
+    std::thread::Builder::new()
+        .spawn(move || {
+            if signals.forever().next().is_some() {
+                if SELECTING.load(Ordering::SeqCst)
+                    && let Some(mode) = &terminal_mode
+                {
+                    let _ = tcsetattr(io::stdin(), SetArg::TCSANOW, mode);
+                }
+                interrupted();
+            }
+        })
+        .context("Could not start interrupt listener")?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn install_interrupt_handler() -> Result<()> {
+    ctrlc::set_handler(|| interrupted()).context("Could not install interrupt handler")
+}
+
+impl Cli {
+    pub fn allow_prompt(&self) -> bool {
+        !self.no_interactive
+            && env::var_os("CI").is_none()
+            && io::stdin().is_terminal()
+            && io::stderr().is_terminal()
+    }
+
+    pub fn confirm(&self, question: &str, disabled_message: &str) -> Result<bool> {
+        if self.yes || self.dry_run {
+            return Ok(true);
+        }
+        if !self.allow_prompt() {
+            bail!("{disabled_message}");
+        }
+        write_prompt(format_args!("{question} [y/N] "))?;
+        let mut answer = String::new();
+        io::stdin()
+            .read_line(&mut answer)
+            .context("Could not read confirmation")?;
+        let answer = answer.trim_end_matches(['\r', '\n']);
+        Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
+    }
+
+    pub fn select(&self, repo: &Repo, cwd: &Path) -> Result<Vec<OsString>> {
+        let mut worktrees: Vec<_> = repo.worktrees.iter().collect();
+        if worktrees.is_empty() {
+            self.warn("No removable worktrees found. The main worktree is not selectable.");
+            return Ok(Vec::new());
+        }
+        worktrees.sort_by(|a, b| sort_key(a).cmp(sort_key(b)));
+        let current = worktrees
+            .iter()
+            .filter(|tree| within(cwd, &tree.path))
+            .max_by_key(|tree| tree.path.components().count())
+            .map(|tree| &tree.path);
+        let current_main = current.is_none() && within(cwd, &repo.main);
+        write_prompt(format_args!(
+            "main worktree ({}, cannot remove){}\n",
+            relative_label(&repo.main, cwd, "main"),
+            if current_main { " [current]" } else { "" }
+        ))?;
+
+        let labels = worktrees.iter().map(|tree| {
+            let branch = match (&tree.branch, tree.detached, &tree.head) {
+                (Some(branch), _, _) => branch.to_string_lossy().into_owned(),
+                (None, true, Some(head)) => {
+                    format!("(detached @ {})", head.chars().take(7).collect::<String>())
+                }
+                (None, true, None) => "(detached)".into(),
+                (None, false, _) => "(no branch)".into(),
+            };
+            let marker = if current == Some(&tree.path) {
+                " [current]"
+            } else {
+                ""
+            };
+            format!(
+                "{branch} ({}){marker}",
+                relative_label(&tree.path, cwd, ".")
+            )
+        });
+        let selector = MultiSelect::new()
+            .with_prompt(
+                "Select worktrees to remove: ↑/↓ to move, space to toggle, Enter to confirm",
+            )
+            .items(labels)
+            .max_length(15)
+            .report(false);
+        let term = Term::stderr();
+        loop {
+            if term.size().0 < 3 {
+                bail!("Terminal is too short to show worktrees. Enlarge it or pass a target.");
+            }
+            SELECTING.store(true, Ordering::SeqCst);
+            let result = selector.clone().interact_on(&term);
+            let indices = match result {
+                Err(dialoguer::Error::IO(err)) if err.kind() == io::ErrorKind::Interrupted => {
+                    interrupted()
+                }
+                other => other,
+            };
+            SELECTING.store(false, Ordering::SeqCst);
+            if indices.is_err() {
+                term.show_cursor()?;
+            }
+            let indices = indices.context("Could not select worktrees")?;
+            if !indices.is_empty() {
+                return Ok(indices
+                    .into_iter()
+                    .map(|index| worktrees[index].path.as_os_str().to_owned())
+                    .collect());
+            }
+            write_prompt(format_args!(
+                "Select at least one worktree, or press Ctrl-C to cancel.\n"
+            ))?;
+        }
+    }
+
+    pub fn info(&self, message: &str) {
+        if !self.quiet && (self.verbose || self.dry_run) {
+            let prefix = if self.dry_run { "DRY RUN: " } else { "" };
+            let _ = writeln!(io::stderr().lock(), "{prefix}{message}");
+        }
+    }
+
+    pub fn notice(&self, message: &str) {
+        if !self.quiet {
+            let _ = writeln!(io::stderr().lock(), "{message}");
+        }
+    }
+
+    pub fn warn(&self, message: &str) {
+        if !self.quiet {
+            diagnostic("33", message);
+        }
+    }
+
+    pub fn error(&self, message: &str) {
+        diagnostic("31", message);
+    }
+}
+
+fn write_prompt(message: fmt::Arguments<'_>) -> Result<()> {
+    #[cfg(unix)]
+    let mut output = {
+        use std::os::fd::AsFd;
+        // Stderr silently accepts EBADF, including writes to a read-only terminal.
+        std::fs::File::from(io::stderr().as_fd().try_clone_to_owned()?)
+    };
+    #[cfg(windows)]
+    let mut output = io::stderr().lock();
+    output
+        .write_fmt(message)
+        .and_then(|()| output.flush())
+        .context("Could not display prompt")
+}
+
+fn sort_key(tree: &Worktree) -> &OsStr {
+    tree.branch
+        .as_deref()
+        .unwrap_or_else(|| tree.path.as_os_str())
+}
+
+fn relative_label(path: &Path, cwd: &Path, same: &str) -> String {
+    let relative = pathdiff::diff_paths(path, cwd);
+    let path = relative.as_deref().unwrap_or(path);
+    if path.as_os_str().is_empty() {
+        same.to_owned()
+    } else {
+        path.display().to_string()
+    }
+}
+
+fn diagnostic(color: &str, message: &str) {
+    let colored = match env::var_os("FORCE_COLOR").as_deref() {
+        Some(force) => force != "0",
+        None => {
+            io::stderr().is_terminal()
+                && env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+                && env::var_os("TERM").as_deref() != Some(OsStr::new("dumb"))
+        }
+    };
+    if colored {
+        let _ = writeln!(io::stderr().lock(), "\x1b[{color}m{message}\x1b[39m");
+    } else {
+        let _ = writeln!(io::stderr().lock(), "{message}");
+    }
+}

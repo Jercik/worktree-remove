@@ -1,0 +1,611 @@
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+use tempfile::TempDir;
+
+struct Repository {
+    root: TempDir,
+    main: PathBuf,
+}
+
+impl Repository {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let main = root.path().join("app");
+        fs::create_dir(&main).unwrap();
+        let repository = Self { root, main };
+        repository.git(&["init", "--initial-branch=main"]);
+        repository.git(&["commit", "--allow-empty", "-m", "initial"]);
+        repository
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.path().join(name)
+    }
+
+    fn command(&self, executable: &str) -> Command {
+        let mut command = Command::new(executable);
+        for (key, _) in env::vars_os() {
+            if key.to_string_lossy().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+        command
+            .current_dir(&self.main)
+            .env_remove("CI")
+            .env_remove("WORKTREE_REMOVE_GIT_PATH")
+            .env("HOME", self.root.path())
+            .env("XDG_CONFIG_HOME", self.path("config"))
+            .env("XDG_DATA_HOME", self.path("data"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", self.path("gitconfig"))
+            .env("GIT_AUTHOR_NAME", "Example")
+            .env("GIT_AUTHOR_EMAIL", "example@example.org")
+            .env("GIT_COMMITTER_NAME", "Example")
+            .env("GIT_COMMITTER_EMAIL", "example@example.org")
+            .env("LC_ALL", "C");
+        command
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let output = self.command("git").args(args).output().unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn linked(&self, branch: &str, directory: &str) -> PathBuf {
+        let path = self.path(directory);
+        self.git(&["worktree", "add", "-b", branch, path.to_str().unwrap()]);
+        path
+    }
+
+    fn cli(&self) -> Command {
+        self.command(env!("CARGO_BIN_EXE_worktree-remove"))
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.cli().args(args).output().unwrap()
+    }
+
+    fn worktrees(&self) -> String {
+        self.git(&["worktree", "list", "--porcelain"])
+    }
+}
+
+fn diagnostics(output: &Output, code: i32) -> &str {
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    std::str::from_utf8(&output.stderr).unwrap()
+}
+
+#[test]
+fn help_and_version_do_not_need_a_repository_or_git() {
+    let empty = tempfile::tempdir().unwrap();
+    let invoke = |arg: &str| {
+        Command::new(env!("CARGO_BIN_EXE_worktree-remove"))
+            .arg(arg)
+            .current_dir(empty.path())
+            .env("WORKTREE_REMOVE_GIT_PATH", empty.path().join("no-git"))
+            .output()
+            .unwrap()
+    };
+    let help = invoke("--help");
+    assert!(help.status.success(), "{help:?}");
+    assert!(help.stderr.is_empty(), "{help:?}");
+    assert!(
+        String::from_utf8(help.stdout)
+            .unwrap()
+            .contains("--dry-run")
+    );
+
+    let version = invoke("-V");
+    assert!(version.status.success(), "{version:?}");
+    assert!(version.stderr.is_empty(), "{version:?}");
+    assert_eq!(
+        String::from_utf8(version.stdout).unwrap().trim_end(),
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+#[test]
+fn missing_target_and_redirected_interactive_selection_are_not_authorization() {
+    let repo = Repository::new();
+    let missing = repo.run(&["--yes"]);
+    assert!(diagnostics(&missing, 1).to_lowercase().contains("target"));
+
+    let disabled = repo.run(&["--interactive", "--yes"]);
+    assert!(
+        diagnostics(&disabled, 1)
+            .to_lowercase()
+            .contains("interactive")
+    );
+}
+
+#[test]
+fn dot_below_a_linked_root_does_not_remove_either_directory() {
+    let repo = Repository::new();
+    let linked = repo.linked("topic", "topic");
+    let nested = linked.join("src");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("draft"), "unsaved work").unwrap();
+
+    let result = repo
+        .cli()
+        .current_dir(&nested)
+        .args(["--yes", "."])
+        .output()
+        .unwrap();
+    let stderr = diagnostics(&result, 1);
+    assert!(
+        stderr.contains("below the root of a linked worktree"),
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(nested.join("draft")).unwrap(),
+        "unsaved work"
+    );
+    assert!(repo.worktrees().contains("branch refs/heads/topic\n"));
+}
+
+#[test]
+fn preview_deduplicates_a_branch_alias_and_path_and_keeps_untracked_changes() {
+    let repo = Repository::new();
+    let linked = repo.linked("feature/topic", "topic checkout");
+    repo.git(&["config", "status.showUntrackedFiles", "no"]);
+    fs::write(linked.join("draft"), "unsaved work").unwrap();
+
+    let preview = repo.run(&["--dry-run", "origin/feature/topic", "../topic checkout"]);
+    let stderr = diagnostics(&preview, 0);
+    assert!(stderr.contains("uncommitted changes"), "{stderr}");
+    assert!(stderr.contains("topic checkout"), "{stderr}");
+    assert_eq!(stderr.matches("Would unregister").count(), 1, "{stderr}");
+    assert_eq!(
+        fs::read_to_string(linked.join("draft")).unwrap(),
+        "unsaved work"
+    );
+    assert!(
+        repo.worktrees()
+            .contains("branch refs/heads/feature/topic\n")
+    );
+}
+
+#[test]
+fn a_status_failure_is_not_a_clean_worktree() {
+    let repo = Repository::new();
+    repo.linked("topic", "unreadable");
+    let index = repo.git(&[
+        "-C",
+        "../unreadable",
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "index",
+    ]);
+    fs::write(index.trim_end(), "not an index").unwrap();
+
+    let removal = repo.run(&["topic"]);
+    let stderr = diagnostics(&removal, 1);
+    assert!(stderr.contains("unreadable"), "{stderr}");
+    assert!(stderr.contains("uncommitted changes"), "{stderr}");
+    assert!(stderr.to_lowercase().contains("index"), "{stderr}");
+    assert!(repo.worktrees().contains("branch refs/heads/topic\n"));
+}
+
+#[test]
+fn dirty_batch_refuses_before_final_confirmation_when_stdin_is_redirected() {
+    let repo = Repository::new();
+    let first = repo.linked("first", "first");
+    let second = repo.linked("second", "second");
+    fs::write(first.join("draft"), "private notes").unwrap();
+
+    let result = repo.run(&["first", "second"]);
+    let stderr = diagnostics(&result, 1);
+    assert!(
+        stderr.contains("1 worktree has uncommitted changes: first"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("--yes"), "{stderr}");
+    assert!(!stderr.contains("[y/N]"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(first.join("draft")).unwrap(),
+        "private notes"
+    );
+    assert!(second.join(".git").is_file());
+}
+
+#[test]
+fn force_does_not_authorize_final_confirmation() {
+    let repo = Repository::new();
+    let first = repo.linked("first", "first");
+    let second = repo.linked("second", "second");
+    fs::write(first.join("draft"), "keep me").unwrap();
+
+    let result = repo.run(&["--force", "--no-interactive", "first", "second"]);
+    let stderr = diagnostics(&result, 1);
+    assert!(stderr.contains("--yes"), "{stderr}");
+    assert_eq!(fs::read_to_string(first.join("draft")).unwrap(), "keep me");
+    assert!(second.join(".git").is_file());
+    let worktrees = repo.worktrees();
+    assert!(worktrees.contains("branch refs/heads/first\n"));
+    assert!(worktrees.contains("branch refs/heads/second\n"));
+}
+
+#[test]
+fn a_locked_target_rejects_the_whole_batch_even_with_force_and_yes() {
+    let repo = Repository::new();
+    let absent = repo.linked("absent", "absent");
+    fs::remove_dir_all(absent).unwrap();
+    repo.linked("locked", "locked");
+    repo.git(&[
+        "worktree",
+        "lock",
+        "--reason",
+        "offline backup",
+        "../locked",
+    ]);
+
+    let result = repo.run(&["--force", "--yes", "--quiet", "absent", "locked"]);
+    let stderr = diagnostics(&result, 1);
+    assert!(stderr.contains("offline backup"), "{stderr}");
+    assert!(stderr.contains("unlock"), "{stderr}");
+    assert!(repo.worktrees().contains("branch refs/heads/absent\n"));
+}
+
+#[test]
+fn removing_a_missing_worktree_leaves_its_branch_and_other_stale_entries() {
+    let repo = Repository::new();
+    let absent = repo.linked("topic", "worktree missing");
+    let unrelated = repo.linked("unrelated", "unrelated");
+    fs::remove_dir_all(absent).unwrap();
+    fs::remove_dir_all(unrelated).unwrap();
+
+    let result = repo.run(&["--yes", "topic"]);
+    assert_eq!(diagnostics(&result, 0), "");
+    let worktrees = repo.worktrees();
+    assert!(
+        !worktrees.contains("branch refs/heads/topic\n"),
+        "{worktrees}"
+    );
+    assert!(
+        worktrees.contains("branch refs/heads/unrelated\n"),
+        "{worktrees}"
+    );
+    repo.git(&["show-ref", "--verify", "refs/heads/topic"]);
+}
+
+#[test]
+fn a_named_orphan_must_belong_to_this_repository_but_explicit_paths_need_not() {
+    let repo = Repository::new();
+    let linked = repo.linked("topic", "app-topic");
+    let parked = repo.path("parked");
+    fs::rename(&linked, &parked).unwrap();
+    repo.git(&["worktree", "prune", "--expire=now"]);
+    fs::rename(&parked, &linked).unwrap();
+    repo.git(&["init", "../other"]);
+
+    let own = repo.run(&["--dry-run", "topic"]);
+    let stderr = diagnostics(&own, 0);
+    assert!(
+        stderr.contains("orphaned directory 'app-topic'"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Would unregister"), "{stderr}");
+
+    let by_name = repo.run(&["--dry-run", "other"]);
+    assert!(diagnostics(&by_name, 1).contains("not a worktree"));
+    let by_path = repo.run(&["--dry-run", "../other"]);
+    assert!(diagnostics(&by_path, 0).contains("unregistered directory 'other'"));
+}
+
+#[test]
+fn a_foreign_linked_worktree_is_not_a_named_orphan_of_this_repository() {
+    let repo = Repository::new();
+    repo.git(&["init", "../other"]);
+    repo.git(&["-C", "../other", "commit", "--allow-empty", "-m", "initial"]);
+    repo.git(&[
+        "-C",
+        "../other",
+        "worktree",
+        "add",
+        "-b",
+        "topic",
+        "../app-topic",
+    ]);
+    let foreign = repo.path("app-topic");
+    let parked = repo.path("parked");
+    fs::rename(&foreign, &parked).unwrap();
+    repo.git(&["-C", "../other", "worktree", "prune", "--expire=now"]);
+    fs::rename(&parked, &foreign).unwrap();
+
+    let result = repo.run(&["--dry-run", "topic"]);
+    let stderr = diagnostics(&result, 1);
+    assert!(stderr.contains("app-topic"), "{stderr}");
+    assert!(stderr.contains("not a worktree"), "{stderr}");
+    assert!(foreign.join(".git").is_file());
+}
+
+#[test]
+fn an_ambiguous_basename_does_not_guess_between_detached_worktrees() {
+    let repo = Repository::new();
+    repo.git(&["worktree", "add", "--detach", "../one/build"]);
+    repo.git(&["worktree", "add", "--detach", "../two/build"]);
+    let ambiguous = repo.run(&["--dry-run", "build"]);
+    let stderr = diagnostics(&ambiguous, 1);
+    assert!(stderr.to_lowercase().contains("multiple"), "{stderr}");
+    assert!(stderr.contains("build"), "{stderr}");
+
+    let by_path = repo.run(&["--dry-run", "../two/build"]);
+    let stderr = diagnostics(&by_path, 0).replace('\\', "/");
+    assert!(stderr.contains("two/build"), "{stderr}");
+    assert!(!stderr.contains("one/build"), "{stderr}");
+}
+
+#[test]
+fn a_preview_from_inside_the_target_warns_without_changing_it() {
+    let repo = Repository::new();
+    let target = repo.linked("topic", "worktree");
+    let result = repo
+        .cli()
+        .current_dir(&target)
+        .args(["--dry-run", "."])
+        .output()
+        .unwrap();
+    let stderr = diagnostics(&result, 0);
+    assert!(stderr.contains("shell"), "{stderr}");
+    assert!(stderr.contains("switch"), "{stderr}");
+    assert!(target.join(".git").is_file());
+    assert!(repo.worktrees().contains("branch refs/heads/topic\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn follows_a_symlinked_parent_but_never_follows_the_final_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let repo = Repository::new();
+    let target = repo.linked("topic", "topic");
+    symlink(&target, repo.path("shortcut")).unwrap();
+    symlink(repo.root.path(), repo.path("alias")).unwrap();
+
+    let parent = repo.run(&["--dry-run", "../alias/topic"]);
+    assert!(diagnostics(&parent, 0).contains("Would unregister"));
+    let final_link = repo.run(&["--dry-run", "../alias/shortcut"]);
+    let stderr = diagnostics(&final_link, 0);
+    assert!(
+        stderr.contains("unregistered directory 'shortcut'"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Would unregister"), "{stderr}");
+
+    let main_alias = repo.run(&["--dry-run", "../alias/app"]);
+    assert!(diagnostics(&main_alias, 1).contains("main worktree"));
+}
+
+#[cfg(target_os = "linux")]
+mod freedesktop_trash {
+    use super::*;
+
+    fn block_trash(repo: &Repository) {
+        fs::create_dir(repo.path("data")).unwrap();
+        fs::write(repo.path("data/Trash"), "not a directory").unwrap();
+    }
+
+    #[test]
+    fn successful_removal_leaves_dirty_files_recoverable_in_trash() {
+        let repo = Repository::new();
+        let target = repo.linked("topic", "local changes");
+        fs::write(target.join("draft"), "recover this").unwrap();
+        fs::create_dir(repo.path("data")).unwrap();
+
+        let result = repo.run(&["--quiet", "--yes", "topic"]);
+        assert_eq!(diagnostics(&result, 0), "");
+        assert!(!target.exists());
+        assert_eq!(
+            fs::read_to_string(repo.path("data/Trash/files/local changes/draft")).unwrap(),
+            "recover this"
+        );
+        assert!(!repo.worktrees().contains("branch refs/heads/topic\n"));
+        repo.git(&["show-ref", "--verify", "refs/heads/topic"]);
+    }
+
+    #[test]
+    fn yes_without_force_keeps_failed_batch_targets_and_removes_successful_ones() {
+        let repo = Repository::new();
+        let keep = repo.linked("topic", "keep");
+        fs::write(keep.join("draft"), "irreplaceable").unwrap();
+        let gone = repo.linked("gone", "missing");
+        fs::remove_dir_all(gone).unwrap();
+        block_trash(&repo);
+
+        let result = repo.run(&["--yes", "topic", "gone"]);
+        let stderr = diagnostics(&result, 1);
+        assert!(stderr.contains("keep"), "{stderr}");
+        assert!(stderr.contains("--force"), "{stderr}");
+        assert!(stderr.contains("1 of 2"), "{stderr}");
+        assert_eq!(
+            fs::read_to_string(keep.join("draft")).unwrap(),
+            "irreplaceable"
+        );
+        let worktrees = repo.worktrees();
+        assert!(worktrees.contains("branch refs/heads/topic\n"));
+        assert!(!worktrees.contains("branch refs/heads/gone\n"));
+    }
+
+    #[test]
+    fn force_and_yes_authorize_the_batch_fallback_on_registered_targets() {
+        let repo = Repository::new();
+        let first = repo.linked("first", "first");
+        let second = repo.linked("second", "second");
+        fs::write(first.join("draft"), "authorized for deletion").unwrap();
+        fs::write(second.join("draft"), "also authorized").unwrap();
+        block_trash(&repo);
+
+        let result = repo.run(&["--force", "--yes", "first", "second"]);
+        let stderr = diagnostics(&result, 0);
+        assert!(stderr.contains("2 of 2"), "{stderr}");
+        assert!(!first.exists());
+        assert!(!second.exists());
+        let worktrees = repo.worktrees();
+        assert!(!worktrees.contains("branch refs/heads/first\n"));
+        assert!(!worktrees.contains("branch refs/heads/second\n"));
+    }
+
+    #[test]
+    fn trash_failure_never_permanently_deletes_an_unregistered_directory() {
+        let repo = Repository::new();
+        fs::create_dir(repo.path("orphan")).unwrap();
+        fs::write(repo.path("orphan/draft"), "recover this").unwrap();
+        block_trash(&repo);
+
+        let result = repo.run(&["--yes", "--force", "../orphan"]);
+        let stderr = diagnostics(&result, 1);
+        assert!(stderr.to_lowercase().contains("trash"), "{stderr}");
+        assert_eq!(
+            fs::read_to_string(repo.path("orphan/draft")).unwrap(),
+            "recover this"
+        );
+    }
+
+    #[test]
+    fn yes_authorizes_the_documented_single_worktree_fallback() {
+        let repo = Repository::new();
+        let target = repo.linked("topic", "topic");
+        fs::write(target.join("draft"), "authorized for deletion").unwrap();
+        block_trash(&repo);
+
+        let result = repo.run(&["--yes", "topic"]);
+        let stderr = diagnostics(&result, 0);
+        assert!(stderr.to_lowercase().contains("permanent"), "{stderr}");
+        assert!(!target.exists());
+        assert!(!repo.worktrees().contains("branch refs/heads/topic\n"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn dirty_targets_share_one_warning_and_declining_final_confirmation_keeps_both() {
+    use nix::pty::openpty;
+    use std::fs::File;
+    use std::io::{BufRead, BufReader, Write};
+
+    let repo = Repository::new();
+    let first = repo.linked("first", "first");
+    let second = repo.linked("second", "second");
+    fs::write(first.join("draft"), "first draft").unwrap();
+    fs::write(second.join("draft"), "second draft").unwrap();
+
+    let pty = openpty(None, None).unwrap();
+    let mut slave = File::from(pty.slave);
+    let mut terminal = File::from(pty.master);
+    terminal.write_all(b"YES\nn\n\x04").unwrap();
+    let result = repo
+        .cli()
+        .args(["first", "second"])
+        .stdin(slave.try_clone().unwrap())
+        .stderr(slave.try_clone().unwrap())
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stdout.is_empty(), "{result:?}");
+    // Keep the slave open while draining: Darwin discards unread bytes on close.
+    slave.write_all(b"\x1e").unwrap();
+    let mut transcript = Vec::new();
+    BufReader::new(terminal)
+        .read_until(0x1e, &mut transcript)
+        .unwrap();
+    let transcript = String::from_utf8(transcript).unwrap();
+    assert!(
+        transcript.contains("2 worktrees have uncommitted changes: first, second"),
+        "{transcript}"
+    );
+    assert!(transcript.contains("Remove anyway?"), "{transcript}");
+    assert!(transcript.contains("Remove 2 worktrees?"), "{transcript}");
+    assert_eq!(transcript.matches("[y/N]").count(), 2, "{transcript}");
+    assert!(transcript.contains("cancelled"), "{transcript}");
+    assert_eq!(
+        fs::read_to_string(first.join("draft")).unwrap(),
+        "first draft"
+    );
+    assert_eq!(
+        fs::read_to_string(second.join("draft")).unwrap(),
+        "second draft"
+    );
+}
+
+#[test]
+fn registered_checkouts_inside_a_bare_repository_are_not_git_metadata() {
+    let repo = Repository::new();
+    repo.git(&["clone", "--bare", ".", "../bare"]);
+    repo.git(&["-C", "../bare", "worktree", "add", "main", "main"]);
+    repo.git(&["-C", "../bare", "worktree", "add", "-b", "topic", "topic"]);
+    let output = repo
+        .cli()
+        .current_dir(repo.path("bare/main"))
+        .args(["--dry-run", "topic"])
+        .output()
+        .unwrap();
+    let preview = diagnostics(&output, 0);
+    assert!(preview.contains("registered worktree 'topic'"), "{preview}");
+    assert!(preview.contains("Would unregister"), "{preview}");
+    assert!(repo.path("bare/topic/.git").is_file());
+
+    fs::rename(repo.path("bare/topic"), repo.path("parked")).unwrap();
+    let output = repo
+        .cli()
+        .current_dir(repo.path("bare/main"))
+        .args(["--dry-run", "topic"])
+        .output()
+        .unwrap();
+    let preview = diagnostics(&output, 0);
+    assert!(preview.contains("Would unregister"), "{preview}");
+    assert!(!preview.contains("Would move"), "{preview}");
+}
+
+#[test]
+fn a_closed_diagnostic_pipe_does_not_prevent_unregistering() {
+    let repo = Repository::new();
+    let gone = repo.linked("topic", "gone");
+    fs::remove_dir_all(gone).unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+
+    let result = repo
+        .cli()
+        .args(["--yes", "--verbose", "topic"])
+        .stderr(writer)
+        .status()
+        .unwrap();
+
+    assert_eq!(result.code(), Some(0));
+    assert!(!repo.worktrees().contains("branch refs/heads/topic\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_answer_cannot_authorize_an_invisible_confirmation() {
+    use nix::pty::openpty;
+    use nix::unistd::ttyname;
+    use std::fs::File;
+    use std::io::Write;
+
+    let repo = Repository::new();
+    let linked = repo.linked("topic", "topic");
+    let pty = openpty(None, None).unwrap();
+    let read_only = File::open(ttyname(&pty.slave).unwrap()).unwrap();
+    let mut terminal = File::from(pty.master);
+    terminal.write_all(b"yes\n\x04").unwrap();
+
+    let result = repo
+        .cli()
+        .arg("topic")
+        .stdin(File::from(pty.slave))
+        .stderr(read_only)
+        .status()
+        .unwrap();
+
+    assert_eq!(result.code(), Some(1));
+    assert!(linked.join(".git").is_file());
+    assert!(repo.worktrees().contains("branch refs/heads/topic\n"));
+}
