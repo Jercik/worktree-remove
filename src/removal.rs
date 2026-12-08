@@ -5,9 +5,9 @@ use std::{env, fs};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 
-use crate::git::{self, Changes, Repo};
+use crate::git::{Changes, Repo};
 use crate::target::{Target, within};
-use crate::ui::Cli;
+use crate::ui::{Cli, Confirmation};
 
 fn warnings(targets: &[Target]) -> Vec<String> {
     let mut dirty = Vec::new();
@@ -56,16 +56,42 @@ pub(crate) fn run(cli: &Cli, repo: &Repo, cwd: &Path, targets: &[Target]) -> Res
     let Some(first) = targets.first() else {
         bail!("No valid targets to remove.");
     };
-    let warnings = warnings(targets);
-    if cli.force || cli.yes || cli.dry_run {
-        for warning in warnings {
-            cli.warn(&warning);
+    if targets.iter().any(|target| target.registered) {
+        for git in repo.git.executable_paths() {
+            if let Some(target) = targets.iter().find(|target| within(git, &target.path)) {
+                bail!(
+                    "The Git executable '{}' is inside '{}'; set WORKTREE_REMOVE_GIT_PATH to a Git executable outside the removal targets.",
+                    git.display(),
+                    target.path.display()
+                );
+            }
         }
-    } else if !warnings.is_empty() {
-        let warning = warnings.join("\n");
-        if !cli.confirm(&format!("{warning}\nRemove anyway?"), &format!("{warning}\nRe-run with --yes, --force, or --dry-run to proceed in non-interactive mode."))? {
-            cli.notice("Removal cancelled.");
-            return Ok(());
+    }
+
+    let warnings = warnings(targets);
+    if !warnings.is_empty() {
+        let confirmation = if cli.force {
+            Confirmation::AssumedYes
+        } else {
+            let warning = warnings.join("\n");
+            cli.confirm(
+                &format!("{warning}\nRemove anyway?"),
+                &format!(
+                    "{warning}\nRe-run with --yes or --dry-run to proceed in non-interactive mode."
+                ),
+            )?
+        };
+        match confirmation {
+            Confirmation::AssumedYes => {
+                for warning in warnings {
+                    cli.warn(&warning);
+                }
+            }
+            Confirmation::Declined => {
+                cli.notice("Removal cancelled.");
+                return Ok(());
+            }
+            Confirmation::PromptedYes => {}
         }
     }
 
@@ -84,16 +110,16 @@ pub(crate) fn run(cli: &Cli, repo: &Repo, cwd: &Path, targets: &[Target]) -> Res
             .collect();
         format!("Remove {} worktrees?\n{}", targets.len(), lines.join("\n"))
     };
-    if !cli.confirm(
+    match cli.confirm(
         &question,
         "Confirmation required. Re-run with --yes or --dry-run to proceed in non-interactive mode.",
     )? {
-        cli.notice("Removal cancelled.");
-        return Ok(());
-    }
-
-    if !cli.dry_run && !cli.yes && cli.allow_prompt() {
-        crate::target::verify_registrations(repo, targets)?;
+        Confirmation::PromptedYes => crate::target::verify_registrations(repo, cwd, targets)?,
+        Confirmation::AssumedYes => {}
+        Confirmation::Declined => {
+            cli.notice("Removal cancelled.");
+            return Ok(());
+        }
     }
     if switch.is_some() {
         if cli.dry_run {
@@ -112,7 +138,7 @@ pub(crate) fn run(cli: &Cli, repo: &Repo, cwd: &Path, targets: &[Target]) -> Res
         }
     }
     if targets.len() == 1 {
-        return remove(cli, &repo.main, first, false);
+        return remove(cli, repo, first, false);
     }
     let workers = rayon::ThreadPoolBuilder::new()
         .num_threads(4.min(targets.len()))
@@ -120,7 +146,7 @@ pub(crate) fn run(cli: &Cli, repo: &Repo, cwd: &Path, targets: &[Target]) -> Res
     let results: Vec<_> = workers.install(|| {
         targets
             .par_iter()
-            .map(|target| remove(cli, &repo.main, target, true))
+            .map(|target| remove(cli, repo, target, true))
             .collect()
     });
     let mut failures = Vec::new();
@@ -172,7 +198,7 @@ fn move_to_trash(path: &Path) -> Result<()> {
     Ok(trash::delete(path)?)
 }
 
-fn remove(cli: &Cli, main: &Path, target: &Target, batch: bool) -> Result<()> {
+fn remove(cli: &Cli, repo: &Repo, target: &Target, batch: bool) -> Result<()> {
     let path = target.path.display();
     let name = &target.name;
     let prefix = if batch {
@@ -211,8 +237,8 @@ fn remove(cli: &Cli, main: &Path, target: &Target, batch: bool) -> Result<()> {
                 let question = format!(
                     "Could not move directory '{name}' to trash: {error:#}. Proceed with unregistering anyway? (Git may permanently delete it)"
                 );
-                if !cli.force && !cli.confirm(&question,
-                    "Trash move failed. Re-run with --yes or --force to proceed in non-interactive mode.")? {
+                if !cli.force && cli.confirm(&question,
+                    "Trash move failed. Re-run with --yes to let Git permanently delete this worktree.")? == Confirmation::Declined {
                     cli.notice("Removal cancelled.");
                     return Ok(());
                 }
@@ -232,7 +258,7 @@ fn remove(cli: &Cli, main: &Path, target: &Target, batch: bool) -> Result<()> {
             }
         }
         info("Unregistering from Git...");
-        git::unregister(main, &target.path, delete_with_git)
+        repo.unregister(&target.path, delete_with_git)
             .context("Could not fully unregister from Git")?;
         info("Unregistered from Git.");
         if delete_with_git {

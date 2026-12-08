@@ -15,10 +15,31 @@ pub(crate) struct Worktree {
     pub lock: Option<String>,
 }
 
+impl Worktree {
+    pub(crate) fn reference(&self) -> String {
+        match (&self.branch, self.detached, &self.head) {
+            (Some(branch), _, _) => format!("branch {}", branch.to_string_lossy()),
+            (None, true, Some(head)) => format!(
+                "detached HEAD @ {}",
+                head.chars().take(7).collect::<String>()
+            ),
+            (None, true, None) => "detached HEAD".into(),
+            (None, false, _) => "no branch".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Git {
+    launcher: PathBuf,
+    resolved: PathBuf,
+}
+
 #[derive(Debug)]
 pub(crate) struct Repo {
+    pub git: Git,
     pub main: PathBuf,
-    pub common: PathBuf,
+    common: PathBuf,
     pub worktrees: Vec<Worktree>,
 }
 
@@ -29,7 +50,7 @@ pub(crate) enum Changes {
     Unknown(String),
 }
 
-fn executable() -> OsString {
+fn configured_executable() -> OsString {
     let Some(value) = env::var_os("WORKTREE_REMOVE_GIT_PATH") else {
         return "git".into();
     };
@@ -40,28 +61,42 @@ fn executable() -> OsString {
     }
 }
 
-pub(crate) fn ensure_available() -> Result<()> {
-    let git = executable();
-    if Command::new(&git)
-        .arg("--version")
-        .output()
-        .is_ok_and(|output| output.status.success())
-    {
-        return Ok(());
+impl Git {
+    pub(crate) fn locate() -> Result<Self> {
+        let name = configured_executable();
+        if let Ok(path) = which::which(&name)
+            && let Some(parent) = path.parent()
+            && let Some(filename) = path.file_name()
+            && let Ok(directory) = dunce::canonicalize(parent)
+            && let launcher = directory.join(filename)
+            && let Ok(resolved) = dunce::canonicalize(&launcher)
+            && Command::new(&launcher)
+                .arg("--version")
+                .output()
+                .is_ok_and(|output| output.status.success())
+        {
+            return Ok(Self { launcher, resolved });
+        }
+        if name == "git" {
+            bail!(
+                "Git is required. Install Git or set WORKTREE_REMOVE_GIT_PATH to a git executable."
+            );
+        }
+        bail!(
+            "Git is required. Check WORKTREE_REMOVE_GIT_PATH ('{}') or install Git.",
+            name.display()
+        );
     }
-    if git == "git" {
-        bail!("Git is required. Install Git or set WORKTREE_REMOVE_GIT_PATH to a git executable.");
-    }
-    bail!(
-        "Git is required. Check WORKTREE_REMOVE_GIT_PATH ('{}') or install Git.",
-        git.display()
-    );
-}
 
-fn git_at(path: &Path) -> Command {
-    let mut command = Command::new(executable());
-    command.arg("-C").arg(path);
-    command
+    pub(crate) fn executable_paths(&self) -> [&Path; 2] {
+        [&self.launcher, &self.resolved]
+    }
+
+    fn at(&self, directory: &Path) -> Command {
+        let mut command = Command::new(&self.launcher);
+        command.arg("-C").arg(directory);
+        command
+    }
 }
 
 fn run(command: &mut Command) -> Result<Vec<u8>> {
@@ -149,18 +184,11 @@ fn without_line_ending(bytes: &[u8]) -> &[u8] {
     bytes.strip_suffix(b"\n").unwrap_or(bytes)
 }
 
-// Older Git writes pathnames unquoted and separates fields with newlines.
-// Check the recorded paths before interpreting those separators as boundaries.
+// Before Git 2.36 a newline in a path was indistinguishable from a porcelain field boundary.
 fn ensure_legacy_paths_representable(common: &Path) -> Result<()> {
-    let reason =
-        "This version of Git cannot list a worktree path containing a newline; upgrade Git";
     ensure!(
-        !common
-            .canonicalize()?
-            .as_os_str()
-            .as_encoded_bytes()
-            .contains(&b'\n'),
-        reason
+        !common.as_os_str().as_encoded_bytes().contains(&b'\n'),
+        "The common Git directory {common:?} contains a newline; listing worktrees requires Git 2.36 or later"
     );
     let entries = match fs::read_dir(common.join("worktrees")) {
         Ok(entries) => entries,
@@ -171,61 +199,68 @@ fn ensure_legacy_paths_representable(common: &Path) -> Result<()> {
         let gitdir = entry?.path().join("gitdir");
         let bytes =
             fs::read(&gitdir).with_context(|| format!("Cannot read '{}'", gitdir.display()))?;
-        ensure!(!without_line_ending(&bytes).contains(&b'\n'), reason);
+        let recorded = without_line_ending(&bytes);
+        if recorded.contains(&b'\n') {
+            bail!(
+                "The worktree path {:?} in {gitdir:?} contains a newline; listing worktrees requires Git 2.36 or later",
+                os_string_from_git(recorded)?
+            );
+        }
     }
     Ok(())
 }
 
-fn rev_parse_path(directory: &Path, option: &str) -> Result<PathBuf> {
-    let output = run(git_at(directory).args(["rev-parse", option]))?;
-    let value = without_line_ending(&output);
-    ensure!(
-        !value.is_empty(),
-        "git rev-parse {option} returned an empty path"
-    );
-    Ok(directory.join(path_from_git(value)?))
-}
-
-fn main_worktree(directory: &Path, common: &Path, reported: &Path) -> Result<PathBuf> {
-    let admin = rev_parse_path(directory, "--git-dir")?;
-    let probe = if same_file::is_same_file(admin, common)?
-        && run(git_at(directory).args(["rev-parse", "--is-inside-work-tree"]))? == b"true\n"
-    {
-        directory
-    } else {
-        reported
-    };
-    let main = if run(git_at(probe).args(["rev-parse", "--is-bare-repository"]))? == b"true\n" {
-        reported.to_owned()
-    } else {
-        rev_parse_path(probe, "--show-toplevel").context(
-            "Cannot identify the main worktree; for a separate Git directory, run from its main checkout",
-        )?
-    };
-    ensure!(
-        same_file::is_same_file(rev_parse_path(&main, "--git-dir")?, common)?,
-        "Git's main worktree '{}' does not identify this repository",
-        main.display()
-    );
-    Ok(main)
-}
-
-impl Repo {
-    pub(crate) fn discover() -> Result<Self> {
-        Self::at(&env::current_dir()?)
+impl Git {
+    fn rev_parse_path(&self, directory: &Path, option: &str) -> Result<PathBuf> {
+        let output = run(self.at(directory).args(["rev-parse", option]))?;
+        let value = without_line_ending(&output);
+        ensure!(
+            !value.is_empty(),
+            "git rev-parse {option} returned an empty path"
+        );
+        Ok(directory.join(path_from_git(value)?))
     }
 
-    fn at(directory: &Path) -> Result<Self> {
-        let common = rev_parse_path(directory, "--git-common-dir")?;
+    fn main_worktree(&self, directory: &Path, common: &Path, reported: &Path) -> Result<PathBuf> {
+        let admin = self.rev_parse_path(directory, "--git-dir")?;
+        let probe = if same_file::is_same_file(admin, common)?
+            && run(self
+                .at(directory)
+                .args(["rev-parse", "--is-inside-work-tree"]))?
+                == b"true\n"
+        {
+            directory
+        } else {
+            reported
+        };
+        let main = if run(self.at(probe).args(["rev-parse", "--is-bare-repository"]))? == b"true\n"
+        {
+            reported.to_owned()
+        } else {
+            self.rev_parse_path(probe, "--show-toplevel").context(
+            "Cannot identify the main worktree; for a separate Git directory, run from its main checkout",
+        )?
+        };
+        ensure!(
+            same_file::is_same_file(self.rev_parse_path(&main, "--git-dir")?, common)?,
+            "Git's main worktree '{}' does not identify this repository",
+            main.display()
+        );
+        Ok(main)
+    }
 
-        let output = git_at(directory)
+    pub(crate) fn repo_at(&self, directory: &Path) -> Result<Repo> {
+        let common = canonical_common(&self.rev_parse_path(directory, "--git-common-dir")?)?;
+
+        let output = self
+            .at(directory)
             .args(["worktree", "list", "--porcelain", "-z"])
             .output()
             .context("Could not run git worktree list")?;
         let entries = if output.status.success() {
             parse_list(&output.stdout, 0)?
         } else {
-            let legacy = run(git_at(directory).args(["worktree", "list", "--porcelain"]))?;
+            let legacy = run(self.at(directory).args(["worktree", "list", "--porcelain"]))?;
             ensure_legacy_paths_representable(&common)?;
             parse_list(&legacy, b'\n')?
         };
@@ -239,97 +274,128 @@ impl Repo {
             .next()
             .context("Unable to determine main worktree from git worktree list")?
             .path;
-        Ok(Self {
-            main: main_worktree(directory, &common, &main)?,
+        Ok(Repo {
+            git: self.clone(),
+            main: self.main_worktree(directory, &common, &main)?,
             common,
             worktrees: entries.collect(),
         })
     }
-}
-
-pub(crate) fn changes(path: &Path) -> Changes {
-    match run(git_at(path).env("GIT_OPTIONAL_LOCKS", "0").args([
-        "status",
-        "--porcelain",
-        "--untracked-files=normal",
-    ])) {
-        Ok(output) if output.is_empty() => Changes::Clean,
-        Ok(_) => Changes::Dirty,
-        Err(error) => Changes::Unknown(format!("{error:#}")),
+    pub(crate) fn changes(&self, path: &Path) -> Changes {
+        let status = run(self.at(path).env("GIT_OPTIONAL_LOCKS", "0").args([
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+        ]));
+        match status {
+            Ok(output) if output.is_empty() => Changes::Clean,
+            Ok(_) => Changes::Dirty,
+            Err(error) => Changes::Unknown(format!("{error:#}")),
+        }
     }
 }
 
-pub(crate) fn linked_to(path: &Path, common: &Path) -> Result<bool> {
-    let gitfile = path.join(".git");
-    let bytes = match fs::read(&gitfile) {
-        Ok(bytes) => bytes,
-        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::IsADirectory) => {
+fn canonical_common(path: &Path) -> Result<PathBuf> {
+    dunce::canonicalize(path)
+        .with_context(|| format!("Cannot resolve Git common directory '{}'", path.display()))
+}
+
+impl Repo {
+    pub(crate) fn common(&self) -> &Path {
+        &self.common
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(main: PathBuf, common: &Path) -> Result<Self> {
+        Ok(Self {
+            git: Git::locate()?,
+            main,
+            common: canonical_common(common)?,
+            worktrees: Vec::new(),
+        })
+    }
+
+    pub(crate) fn has_linked_worktree(&self, path: &Path) -> Result<bool> {
+        let gitfile = path.join(".git");
+        let bytes = match fs::read(&gitfile) {
+            Ok(bytes) => bytes,
+            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::IsADirectory) => {
+                return Ok(false);
+            }
+            #[cfg(windows)]
+            Err(error) if error.kind() == ErrorKind::PermissionDenied && gitfile.is_dir() => {
+                return Ok(false);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("Cannot read '{}'", gitfile.display()));
+            }
+        };
+        let Some(gitdir) = without_line_ending(&bytes).strip_prefix(b"gitdir: ") else {
+            return Ok(false);
+        };
+        if gitdir.is_empty() {
             return Ok(false);
         }
-        #[cfg(windows)]
-        Err(error) if error.kind() == ErrorKind::PermissionDenied && gitfile.is_dir() => {
+        let gitdir = path.join(path_from_git(gitdir)?);
+        let Some(worktrees) = gitdir.parent() else {
+            return Ok(false);
+        };
+        if worktrees.file_name().is_none_or(|name| name != "worktrees")
+            || gitdir.file_name().is_none()
+        {
             return Ok(false);
         }
-        Err(error) => {
-            return Err(error).with_context(|| format!("Cannot read '{}'", gitfile.display()));
+        let Some(owner) = worktrees.parent() else {
+            return Ok(false);
+        };
+        match dunce::canonicalize(owner) {
+            Ok(owner) => Ok(owner == self.common),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
         }
-    };
-    let Some(gitdir) = without_line_ending(&bytes).strip_prefix(b"gitdir: ") else {
-        return Ok(false);
-    };
-    if gitdir.is_empty() {
-        return Ok(false);
     }
-    let gitdir = path.join(path_from_git(gitdir)?);
-    let Some(worktrees) = gitdir.parent() else {
-        return Ok(false);
-    };
-    if worktrees.file_name().is_none_or(|name| name != "worktrees") || gitdir.file_name().is_none()
-    {
-        return Ok(false);
-    }
-    let Some(owner) = worktrees.parent() else {
-        return Ok(false);
-    };
-    match fs::canonicalize(owner) {
-        Ok(owner) => Ok(owner == fs::canonicalize(common)?),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
-}
 
-pub(crate) fn unregister(main: &Path, path: &Path, force: bool) -> Result<()> {
-    let mut command = git_at(main);
-    command.args([
-        "-c",
-        "status.showUntrackedFiles=normal",
-        "worktree",
-        "remove",
-    ]);
-    if force {
-        command.arg("--force");
+    pub(crate) fn unregister(&self, path: &Path, force: bool) -> Result<()> {
+        let mut command = self.git.at(&self.main);
+        command.args([
+            "-c",
+            "status.showUntrackedFiles=normal",
+            "worktree",
+            "remove",
+        ]);
+        if force {
+            command.arg("--force");
+        }
+        let Err(error) = run(command.arg("--").arg(path)) else {
+            return Ok(());
+        };
+        if !path.try_exists()?
+            && !self
+                .git
+                .repo_at(&self.main)?
+                .worktrees
+                .iter()
+                .any(|entry| entry.path == path)
+        {
+            return Ok(());
+        }
+        Err(error)
     }
-    let Err(error) = run(command.arg("--").arg(path)) else {
-        return Ok(());
-    };
-    let message = error.to_string();
-    if message.contains("use --force to delete it") {
-        bail!("worktree has local modifications; re-run with --force");
-    }
-    if !path.try_exists()?
-        && !Repo::at(main)?
-            .worktrees
-            .iter()
-            .any(|entry| entry.path == path)
-    {
-        return Ok(());
-    }
-    Err(error)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unresolved_head_without_a_detached_marker_is_not_a_detached_checkout() {
+        let entries = parse_list(
+            b"worktree /project/topic\0HEAD 0000000000000000000000000000000000000000\0\0",
+            0,
+        )
+        .unwrap();
+        assert_eq!(entries[0].reference(), "no branch");
+    }
 
     #[test]
     fn nul_format_preserves_path_and_lock_whitespace() {
@@ -348,6 +414,30 @@ mod tests {
                 lock: Some(" first\nsecond ".into()),
             }]
         );
+    }
+
+    #[test]
+    fn legacy_listing_names_a_common_directory_containing_a_newline() {
+        let error = ensure_legacy_paths_representable(Path::new("main\nmetadata")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            r#"The common Git directory "main\nmetadata" contains a newline; listing worktrees requires Git 2.36 or later"#
+        );
+    }
+
+    #[test]
+    fn legacy_listing_names_the_entry_and_escapes_its_recorded_multiline_path() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let admin = temp.path().join("worktrees").join("special-registration");
+        fs::create_dir_all(&admin)?;
+        fs::write(admin.join("gitdir"), b"/feature\nname/.git\n")?;
+
+        let message = ensure_legacy_paths_representable(temp.path())
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains(r#""/feature\nname/.git""#));
+        assert!(message.contains("special-registration"));
+        Ok(())
     }
 
     #[test]
@@ -384,8 +474,8 @@ mod tests {
         assert_eq!(entries[1].path.as_os_str().as_bytes(), b"/project-\xfe");
     }
 
-    fn initial_commit(root: &Path) -> Result<()> {
-        run(git_at(root).args([
+    fn initial_commit(git: &Git, root: &Path) -> Result<()> {
+        run(git.at(root).args([
             "-c",
             "user.name=Test",
             "-c",
@@ -403,23 +493,26 @@ mod tests {
     #[test]
     fn separate_git_directory_uses_actual_checkout_and_rejects_an_undiscoverable_main() -> Result<()>
     {
+        let git = Git::locate()?;
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let actual = root.join("actual");
         let metadata = root.join("metadata");
         let linked = root.join("linked");
-        run(git_at(&root)
+        run(git
+            .at(&root)
             .args(["init", "--quiet", "--separate-git-dir"])
             .arg(metadata)
             .arg(&actual))?;
-        initial_commit(&actual)?;
-        run(git_at(&actual)
+        initial_commit(&git, &actual)?;
+        run(git
+            .at(&actual)
             .args(["worktree", "add", "--detach"])
             .arg(&linked))?;
 
-        assert!(same_file::is_same_file(Repo::at(&actual)?.main, actual)?);
+        assert!(same_file::is_same_file(git.repo_at(&actual)?.main, actual)?);
         assert!(
-            Repo::at(&linked)
+            git.repo_at(&linked)
                 .unwrap_err()
                 .to_string()
                 .contains("run from its main checkout")
@@ -431,20 +524,23 @@ mod tests {
     #[test]
     fn lists_worktree_on_non_utf8_branch() -> Result<()> {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let git = Git::locate()?;
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
-        run(git_at(&root).args(["init", "--quiet"]))?;
-        initial_commit(&root)?;
+        run(git.at(&root).args(["init", "--quiet"]))?;
+        initial_commit(&git, &root)?;
         let linked = root.join("linked");
-        run(git_at(&root)
+        run(git
+            .at(&root)
             .args(["worktree", "add", "--detach"])
             .arg(&linked))?;
-        run(git_at(&linked)
+        run(git
+            .at(&linked)
             .args(["symbolic-ref", "HEAD"])
             .arg(OsStr::from_bytes(b"refs/heads/topic-\xff")))?;
 
         assert_eq!(
-            Repo::at(&root)?.worktrees[0].branch.as_deref(),
+            git.repo_at(&root)?.worktrees[0].branch.as_deref(),
             Some(OsStr::from_bytes(b"topic-\xff"))
         );
         Ok(())
@@ -452,20 +548,24 @@ mod tests {
 
     #[test]
     fn unforced_git_removal_keeps_untracked_files_even_if_status_hides_them() -> Result<()> {
+        let git = Git::locate()?;
         let temp = tempfile::tempdir()?;
         let root = temp.path();
-        run(git_at(root).args(["init", "--quiet"]))?;
-        initial_commit(root)?;
+        run(git.at(root).args(["init", "--quiet"]))?;
+        initial_commit(&git, root)?;
         let linked = root.join("linked");
-        run(git_at(root)
+        run(git
+            .at(root)
             .args(["worktree", "add", "--detach"])
             .arg(&linked))?;
-        run(git_at(root).args(["config", "status.showUntrackedFiles", "no"]))?;
+        run(git
+            .at(root)
+            .args(["config", "status.showUntrackedFiles", "no"]))?;
         let draft = linked.join("draft");
         fs::write(&draft, "notes")?;
 
-        assert_eq!(changes(&linked), Changes::Dirty);
-        assert!(unregister(root, &linked, false).is_err());
+        assert_eq!(git.changes(&linked), Changes::Dirty);
+        assert!(git.repo_at(root)?.unregister(&linked, false).is_err());
         assert_eq!(fs::read_to_string(draft)?, "notes");
         Ok(())
     }

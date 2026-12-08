@@ -153,6 +153,13 @@ enum Selection<'a> {
     Candidates(Vec<PathBuf>),
 }
 
+pub(crate) fn containing_worktree<'a>(repo: &'a Repo, path: &Path) -> Option<&'a Worktree> {
+    repo.worktrees
+        .iter()
+        .filter(|tree| within(path, &tree.path))
+        .max_by_key(|tree| tree.path.components().count())
+}
+
 fn select<'a>(repo: &'a Repo, cwd: &Path, input: &OsStr, explicit: bool) -> Result<Selection<'a>> {
     let label = input.to_string_lossy();
     let direct = input_path(input, cwd)?;
@@ -161,11 +168,7 @@ fn select<'a>(repo: &'a Repo, cwd: &Path, input: &OsStr, explicit: bool) -> Resu
             return Ok(Selection::Registered(tree));
         }
         if Path::new(input) == Path::new(".")
-            && let Some(tree) = repo
-                .worktrees
-                .iter()
-                .filter(|tree| within(cwd, &tree.path))
-                .max_by_key(|tree| tree.path.components().count())
+            && let Some(tree) = containing_worktree(repo, cwd)
         {
             bail!(
                 "'.' is below the root of a linked worktree. Pass '{}' to remove that worktree, or '{}' to move just this directory to trash.",
@@ -270,7 +273,7 @@ fn existing_candidate(paths: &[PathBuf], input: &OsStr, explicit: bool) -> Resul
         if directory_exists(path)? {
             if let Some(first) = found {
                 bail!(
-                    "Multiple directories exist for '{}': '{}' and '{}'. Re-run with --interactive or pass a full path.",
+                    "Multiple directories exist for '{}': '{}' and '{}'. Pass the full path of the one to remove.",
                     input.to_string_lossy(),
                     first.display(),
                     path.display()
@@ -296,16 +299,18 @@ fn existing_candidate(paths: &[PathBuf], input: &OsStr, explicit: bool) -> Resul
 
 fn is_bare_checkout(
     repo: &Repo,
-    common: &Path,
     path: &Path,
     tree: Option<&Worktree>,
     present: bool,
 ) -> Result<bool> {
-    if tree.is_none() || path_key(&repo.main) != path_key(common) {
+    if tree.is_none() || path_key(&repo.main) != path_key(repo.common()) {
         return Ok(false);
     }
     let key = path_key(path);
-    let first = key.strip_prefix(path_key(common))?.components().next();
+    let first = key
+        .strip_prefix(path_key(repo.common()))?
+        .components()
+        .next();
     if let Some(name) = first.and_then(|c| c.as_os_str().to_str())
         && matches!(
             name,
@@ -329,19 +334,13 @@ fn is_bare_checkout(
         return Ok(false);
     }
     if present {
-        git::linked_to(path, common)
+        repo.has_linked_worktree(path)
     } else {
         Ok(true)
     }
 }
 
-fn check_safe(
-    repo: &Repo,
-    common: &Path,
-    path: &Path,
-    tree: Option<&Worktree>,
-    present: bool,
-) -> Result<()> {
+fn check_safe(repo: &Repo, path: &Path, tree: Option<&Worktree>, present: bool) -> Result<()> {
     if path.parent().is_none() {
         bail!("Refusing to remove a filesystem root directory.");
     }
@@ -354,8 +353,8 @@ fn check_safe(
     if tree.is_none() && within(path, &repo.main) {
         bail!("Refusing to remove an unregistered directory inside the main worktree.");
     }
-    if within(common, path)
-        || (within(path, common) && !is_bare_checkout(repo, common, path, tree, present)?)
+    if within(repo.common(), path)
+        || (within(path, repo.common()) && !is_bare_checkout(repo, path, tree, present)?)
     {
         bail!("Refusing to remove the repository's Git metadata or a directory containing it.");
     }
@@ -379,31 +378,19 @@ fn check_safe(
     Ok(())
 }
 
-pub(crate) fn verify_registrations(repo: &Repo, targets: &[Target]) -> Result<()> {
-    check_registrations(repo, &Repo::discover()?, targets)
+pub(crate) fn verify_registrations(repo: &Repo, cwd: &Path, targets: &[Target]) -> Result<()> {
+    check_registrations(repo, &repo.git.repo_at(cwd)?, targets)
 }
 
 fn check_registrations(before: &Repo, after: &Repo, targets: &[Target]) -> Result<()> {
     if path_key(&before.main) != path_key(&after.main)
-        || path_key(&before.common) != path_key(&after.common)
+        || path_key(before.common()) != path_key(after.common())
     {
         bail!("Repository changed since selection; refusing removal.");
     }
-    let common = dunce::canonicalize(&after.common).with_context(|| {
-        format!(
-            "Cannot resolve Git common directory '{}'",
-            after.common.display()
-        )
-    })?;
     for target in targets {
         let registered = by_path(after, &target.path);
-        check_safe(
-            after,
-            &common,
-            &target.path,
-            registered,
-            target.verify_entry()?,
-        )?;
+        check_safe(after, &target.path, registered, target.verify_entry()?)?;
         if registered != by_path(before, &target.path) {
             bail!(
                 "Git registration for '{}' changed since selection; refusing removal.",
@@ -415,12 +402,6 @@ fn check_registrations(before: &Repo, after: &Repo, targets: &[Target]) -> Resul
 }
 
 pub(crate) fn resolve(repo: &Repo, cwd: &Path, inputs: &[OsString]) -> Result<Vec<Target>> {
-    let common = dunce::canonicalize(&repo.common).with_context(|| {
-        format!(
-            "Cannot resolve Git common directory '{}'",
-            repo.common.display()
-        )
-    })?;
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
     for arg in inputs {
@@ -441,7 +422,7 @@ pub(crate) fn resolve(repo: &Repo, cwd: &Path, inputs: &[OsString]) -> Result<Ve
                 if !explicit
                     && tree.is_none()
                     && path_key(&path) != path_key(&repo.main)
-                    && !git::linked_to(&path, &common)?
+                    && !repo.has_linked_worktree(&path)?
                 {
                     bail!(
                         "'{}' matches '{}' but is not a worktree of this repository. Pass its path to remove it anyway.",
@@ -457,7 +438,7 @@ pub(crate) fn resolve(repo: &Repo, cwd: &Path, inputs: &[OsString]) -> Result<Ve
         }
         let entry = entry_identity(&path)?;
         let existed = entry.is_some();
-        check_safe(repo, &common, &path, tree, existed)?;
+        check_safe(repo, &path, tree, existed)?;
         if existed && !directory_exists(&path)? {
             bail!("Target '{}' is no longer a directory.", path.display());
         }
@@ -473,7 +454,7 @@ pub(crate) fn resolve(repo: &Repo, cwd: &Path, inputs: &[OsString]) -> Result<Ve
             }
         }
         let changes = if tree.is_some() && existed {
-            git::changes(&path)
+            repo.git.changes(&path)
         } else {
             Changes::Clean
         };
@@ -482,14 +463,7 @@ pub(crate) fn resolve(repo: &Repo, cwd: &Path, inputs: &[OsString]) -> Result<Ve
             (None, true) => "unregistered directory",
             (None, false) => "orphaned directory",
         };
-        let reference = tree.map(|tree| match (&tree.branch, &tree.head) {
-            (Some(branch), _) => format!("branch {}", branch.to_string_lossy()),
-            (_, Some(head)) => format!(
-                "detached HEAD @ {}",
-                head.chars().take(7).collect::<String>()
-            ),
-            _ => "detached HEAD".to_owned(),
-        });
+        let reference = tree.map(Worktree::reference);
         let display = if explicit {
             None
         } else {
@@ -537,11 +511,9 @@ mod tests {
     use tempfile::tempdir;
 
     fn repo(root: &Path) -> Repo {
-        Repo {
-            main: root.join("app"),
-            common: root.join("metadata/git"),
-            worktrees: Vec::new(),
-        }
+        let common = root.join("metadata/git");
+        fs::create_dir_all(&common).unwrap();
+        Repo::fixture(root.join("app"), &common).unwrap()
     }
 
     fn worktree(path: PathBuf, branch: Option<&str>) -> Worktree {
@@ -564,7 +536,6 @@ mod tests {
     fn exact_branch_wins_over_remote_shorthand_and_only_one_prefix_is_removed() {
         let root = tempdir().unwrap();
         let mut repo = repo(root.path());
-        fs::create_dir_all(&repo.common).unwrap();
         repo.worktrees = vec![
             worktree(root.path().join("first"), Some("topic")),
             worktree(root.path().join("second"), Some("origin/topic")),
@@ -584,7 +555,6 @@ mod tests {
     fn ambiguous_basename_requires_an_explicit_path() {
         let root = tempdir().unwrap();
         let mut repo = repo(root.path());
-        fs::create_dir_all(&repo.common).unwrap();
         repo.worktrees = vec![
             worktree(root.path().join("one/review"), None),
             worktree(root.path().join("two/review"), None),
@@ -599,7 +569,6 @@ mod tests {
     fn matched_detached_worktree_reports_abbreviated_head() {
         let root = tempdir().unwrap();
         let mut repo = repo(root.path());
-        fs::create_dir_all(&repo.common).unwrap();
         repo.worktrees
             .push(worktree(root.path().join("app-topic"), None));
         let target = resolve_one(&repo, "topic").unwrap();
@@ -611,7 +580,6 @@ mod tests {
     fn branch_like_input_cannot_escape_through_a_parent_segment() {
         let root = tempdir().unwrap();
         let repo = repo(root.path());
-        fs::create_dir_all(&repo.common).unwrap();
         assert_eq!(
             resolve_one(&repo, r"topic\..\other")
                 .err()
@@ -625,7 +593,7 @@ mod tests {
     fn protects_separate_git_directory_and_its_ancestors_and_descendants() {
         let root = tempdir().unwrap();
         let repo = repo(root.path());
-        fs::create_dir_all(repo.common.join("objects")).unwrap();
+        fs::create_dir_all(repo.common().join("objects")).unwrap();
         assert_eq!(
             resolve_one(&repo, "../metadata/git")
                 .err()
@@ -651,7 +619,6 @@ mod tests {
         let root = tempdir().unwrap();
         let root = dunce::canonicalize(root.path()).unwrap();
         let mut repo = repo(&root);
-        fs::create_dir_all(&repo.common).unwrap();
         fs::create_dir(root.join("features")).unwrap();
         let mut tree = worktree(root.join("features/locked"), None);
         tree.lock = Some("offline".to_owned());
@@ -666,7 +633,6 @@ mod tests {
     fn explicit_path_keeps_trailing_spaces() {
         let root = tempdir().unwrap();
         let repo = repo(root.path());
-        fs::create_dir_all(&repo.common).unwrap();
         fs::create_dir(root.path().join("topic")).unwrap();
         fs::create_dir(root.path().join("topic ")).unwrap();
         let target = resolve_one(&repo, "../topic ").unwrap();
@@ -677,7 +643,6 @@ mod tests {
     fn refuses_a_worktree_locked_since_confirmation_was_requested() {
         let root = tempdir().unwrap();
         let mut original = repo(root.path());
-        fs::create_dir_all(&original.common).unwrap();
         original
             .worktrees
             .push(worktree(root.path().join("feature"), Some("topic")));
@@ -697,7 +662,6 @@ mod tests {
     fn refuses_overlapping_batch_targets() {
         let root = tempdir().unwrap();
         let repo = repo(root.path());
-        fs::create_dir_all(&repo.common).unwrap();
         fs::create_dir_all(root.path().join("feature/subtree")).unwrap();
         let result = resolve(
             &repo,
@@ -717,7 +681,6 @@ mod tests {
     fn verifies_original_directory_but_not_its_replacement() {
         let root = tempdir().unwrap();
         let repo = repo(root.path());
-        fs::create_dir_all(&repo.common).unwrap();
         let dir = root.path().join("feature");
         fs::create_dir(&dir).unwrap();
         let target = resolve_one(&repo, "../feature").unwrap();
@@ -740,7 +703,6 @@ mod tests {
         use std::os::unix::fs::symlink;
         let root = tempdir().unwrap();
         let repo = repo(root.path());
-        fs::create_dir_all(&repo.common).unwrap();
         let directory = root.path().join("elsewhere");
         fs::create_dir(&directory).unwrap();
         let shortcut = root.path().join("shortcut");

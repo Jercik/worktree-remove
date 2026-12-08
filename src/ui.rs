@@ -12,7 +12,7 @@ use clap::Parser;
 use dialoguer::{MultiSelect, console::Term};
 
 use crate::git::{Repo, Worktree};
-use crate::target::within;
+use crate::target::{containing_worktree, within};
 
 #[derive(Parser)]
 #[command(
@@ -56,7 +56,7 @@ pub(crate) struct Cli {
     #[arg(
         short,
         long,
-        help = "Skip safety prompts on failures and uncommitted changes"
+        help = "Skip the uncommitted-changes prompt and allow Git to delete a registered worktree permanently if trash fails"
     )]
     pub force: bool,
     #[arg(long, help = "Show what would be removed without making changes")]
@@ -65,6 +65,13 @@ pub(crate) struct Cli {
     pub verbose: bool,
     #[arg(long, help = "Suppress non-error output")]
     pub quiet: bool,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum Confirmation {
+    AssumedYes,
+    PromptedYes,
+    Declined,
 }
 
 static SELECTING: AtomicBool = AtomicBool::new(false);
@@ -118,9 +125,9 @@ impl Cli {
             && io::stderr().is_terminal()
     }
 
-    pub fn confirm(&self, question: &str, disabled_message: &str) -> Result<bool> {
+    pub fn confirm(&self, question: &str, disabled_message: &str) -> Result<Confirmation> {
         if self.yes || self.dry_run {
-            return Ok(true);
+            return Ok(Confirmation::AssumedYes);
         }
         if !self.allow_prompt() {
             bail!("{disabled_message}");
@@ -131,7 +138,13 @@ impl Cli {
             .read_line(&mut answer)
             .context("Could not read confirmation")?;
         let answer = answer.trim_end_matches(['\r', '\n']);
-        Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
+        Ok(
+            if answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes") {
+                Confirmation::PromptedYes
+            } else {
+                Confirmation::Declined
+            },
+        )
     }
 
     pub fn select(&self, repo: &Repo, cwd: &Path) -> Result<Vec<OsString>> {
@@ -141,11 +154,7 @@ impl Cli {
             return Ok(Vec::new());
         }
         worktrees.sort_by(|a, b| sort_key(a).cmp(sort_key(b)));
-        let current = worktrees
-            .iter()
-            .filter(|tree| within(cwd, &tree.path))
-            .max_by_key(|tree| tree.path.components().count())
-            .map(|tree| &tree.path);
+        let current = containing_worktree(repo, cwd).map(|tree| &tree.path);
         let current_main = current.is_none() && within(cwd, &repo.main);
         write_prompt(format_args!(
             "main worktree ({}, cannot remove){}\n",
@@ -154,21 +163,14 @@ impl Cli {
         ))?;
 
         let labels = worktrees.iter().map(|tree| {
-            let branch = match (&tree.branch, tree.detached, &tree.head) {
-                (Some(branch), _, _) => branch.to_string_lossy().into_owned(),
-                (None, true, Some(head)) => {
-                    format!("(detached @ {})", head.chars().take(7).collect::<String>())
-                }
-                (None, true, None) => "(detached)".into(),
-                (None, false, _) => "(no branch)".into(),
-            };
+            let reference = tree.reference();
             let marker = if current == Some(&tree.path) {
                 " [current]"
             } else {
                 ""
             };
             format!(
-                "{branch} ({}){marker}",
+                "{reference} ({}){marker}",
                 relative_label(&tree.path, cwd, ".")
             )
         });

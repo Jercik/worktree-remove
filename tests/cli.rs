@@ -116,11 +116,8 @@ fn missing_target_and_redirected_interactive_selection_are_not_authorization() {
     assert!(diagnostics(&missing, 1).to_lowercase().contains("target"));
 
     let disabled = repo.run(&["--interactive", "--yes"]);
-    assert!(
-        diagnostics(&disabled, 1)
-            .to_lowercase()
-            .contains("interactive")
-    );
+    let stderr = diagnostics(&disabled, 1);
+    assert!(stderr.contains("terminal on stdin and stderr"), "{stderr}");
 }
 
 #[test]
@@ -206,7 +203,8 @@ fn dirty_batch_refuses_before_final_confirmation_when_stdin_is_redirected() {
         stderr.contains("1 worktree has uncommitted changes: first"),
         "{stderr}"
     );
-    assert!(stderr.contains("--yes"), "{stderr}");
+    assert!(stderr.contains("--yes or --dry-run"), "{stderr}");
+    assert!(!stderr.contains("--force"), "{stderr}");
     assert!(!stderr.contains("[y/N]"), "{stderr}");
     assert_eq!(
         fs::read_to_string(first.join("draft")).unwrap(),
@@ -327,6 +325,43 @@ fn a_foreign_linked_worktree_is_not_a_named_orphan_of_this_repository() {
 }
 
 #[test]
+fn ambiguous_unregistered_directories_require_a_path_not_the_picker() {
+    let repo = Repository::new();
+    fs::create_dir(repo.path("app-draft")).unwrap();
+    fs::create_dir(repo.path("draft")).unwrap();
+    let output = repo.run(&["--dry-run", "draft"]);
+    let stderr = diagnostics(&output, 1);
+    assert!(stderr.contains("Pass the full path"), "{stderr}");
+    assert!(!stderr.contains("--interactive"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn deleted_working_directory_names_the_directory_problem() {
+    let repo = Repository::new();
+    let directory = repo.path("gone");
+    fs::create_dir(&directory).unwrap();
+    let output = repo
+        .command("sh")
+        .current_dir(&directory)
+        .args([
+            "-c",
+            r#"rmdir ../gone && exec "$@""#,
+            "sh",
+            env!("CARGO_BIN_EXE_worktree-remove"),
+            "--dry-run",
+            ".",
+        ])
+        .output()
+        .unwrap();
+    let stderr = diagnostics(&output, 1);
+    assert!(
+        stderr.contains("Cannot determine the current directory"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn an_ambiguous_basename_does_not_guess_between_detached_worktrees() {
     let repo = Repository::new();
     repo.git(&["worktree", "add", "--detach", "../one/build"]);
@@ -352,9 +387,17 @@ fn a_preview_from_inside_the_target_warns_without_changing_it() {
         .args(["--dry-run", "."])
         .output()
         .unwrap();
-    let stderr = diagnostics(&result, 0);
-    assert!(stderr.contains("shell"), "{stderr}");
-    assert!(stderr.contains("switch"), "{stderr}");
+    let stderr = diagnostics(&result, 0).replace('\\', "/");
+    let main = dunce::canonicalize(&repo.main).unwrap();
+    let destination = main.display().to_string().replace('\\', "/");
+    assert!(
+        stderr.contains("Current directory is inside 'worktree'"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("Switch it to '{destination}'")),
+        "{stderr}"
+    );
     assert!(target.join(".git").is_file());
     assert!(repo.worktrees().contains("branch refs/heads/topic\n"));
 }
@@ -383,6 +426,78 @@ fn follows_a_symlinked_parent_but_never_follows_the_final_symlink() {
     assert!(diagnostics(&main_alias, 1).contains("main worktree"));
 }
 
+#[cfg(unix)]
+fn write_git_wrapper(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, "#!/bin/sh\nexec git \"$@\"\n").unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn git_launcher_keeps_its_invocation_name_and_survives_the_removal() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let repo = Repository::new();
+    let linked = repo.linked("topic", "topic");
+    let dispatcher = repo.path("dispatcher");
+    fs::write(
+        &dispatcher,
+        "#!/bin/sh\n[ \"${0##*/}\" = fixture-git ] || exit 77\nexec git \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&dispatcher, fs::Permissions::from_mode(0o755)).unwrap();
+    let launcher = linked.join("fixture-git");
+    symlink(&dispatcher, &launcher).unwrap();
+    let result = repo
+        .cli()
+        .env("WORKTREE_REMOVE_GIT_PATH", &launcher)
+        .args(["--yes", "topic"])
+        .output()
+        .unwrap();
+    assert!(diagnostics(&result, 1).contains("outside the removal targets"));
+    assert!(launcher.is_symlink());
+    assert!(repo.worktrees().contains("branch refs/heads/topic\n"));
+
+    let outside = repo.path("fixture-git");
+    symlink(&dispatcher, &outside).unwrap();
+    let result = repo
+        .cli()
+        .env("WORKTREE_REMOVE_GIT_PATH", outside)
+        .args(["--dry-run", "topic"])
+        .output()
+        .unwrap();
+    assert!(diagnostics(&result, 0).contains("Would unregister"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_launcher_on_path_cannot_remove_the_git_executable_it_points_to() {
+    use std::os::unix::fs::symlink;
+
+    let repo = Repository::new();
+    let linked = repo.linked("topic", "topic");
+    let wrapper = linked.join("driver");
+    write_git_wrapper(&wrapper);
+    let launchers = repo.path("bin");
+    fs::create_dir(&launchers).unwrap();
+    symlink(&wrapper, launchers.join("fixture-git")).unwrap();
+    let search = env::join_paths(
+        std::iter::once(launchers).chain(env::split_paths(&env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
+    let result = repo
+        .cli()
+        .env("WORKTREE_REMOVE_GIT_PATH", "fixture-git")
+        .env("PATH", search)
+        .args(["--no-interactive", "topic"])
+        .output()
+        .unwrap();
+    assert!(diagnostics(&result, 1).contains("outside the removal targets"));
+    assert!(wrapper.is_file());
+    assert!(repo.worktrees().contains("branch refs/heads/topic\n"));
+}
+
 #[cfg(target_os = "linux")]
 mod freedesktop_trash {
     use super::*;
@@ -390,6 +505,28 @@ mod freedesktop_trash {
     fn block_trash(repo: &Repository) {
         fs::create_dir(repo.path("data")).unwrap();
         fs::write(repo.path("data/Trash"), "not a directory").unwrap();
+    }
+
+    #[test]
+    fn relative_git_path_survives_switching_out_of_the_selected_worktree() {
+        let repo = Repository::new();
+        let tools = repo.path("tools");
+        fs::create_dir(&tools).unwrap();
+        write_git_wrapper(&tools.join("fixture-git"));
+        fs::create_dir(repo.path("linked")).unwrap();
+        let target = repo.linked("topic", "linked/topic");
+        fs::create_dir(repo.path("data")).unwrap();
+
+        let result = repo
+            .cli()
+            .current_dir(&target)
+            .env("WORKTREE_REMOVE_GIT_PATH", "../../tools/fixture-git")
+            .args(["--yes", "."])
+            .output()
+            .unwrap();
+        diagnostics(&result, 0);
+        assert!(repo.path("data/Trash/files/topic/.git").is_file());
+        assert!(!repo.worktrees().contains("branch refs/heads/topic\n"));
     }
 
     #[test]

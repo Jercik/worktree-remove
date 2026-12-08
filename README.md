@@ -2,7 +2,7 @@
 
 Source: https://code.j4k.dev/j4k-oss/worktree-remove. github.com/Jercik/worktree-remove is a read-only mirror; open issues and pull requests on the Forge.
 
-Safely remove one or more Git worktrees and their directories, handling uncommitted changes and orphaned folders.
+Remove one or more Git worktrees, check for uncommitted changes, and move their directories to the system trash.
 
 ## Install
 
@@ -17,9 +17,9 @@ brew install j4k-oss/tools/worktree-remove
 worktree-remove --version
 ```
 
-To upgrade, run `brew update` followed by `brew upgrade j4k-oss/tools/worktree-remove`. On Apple Silicon with macOS 15 (Sequoia) or later, the formula installs the release binary. On other Macs and Linux it builds from source.
+To upgrade, run `brew update` followed by `brew upgrade j4k-oss/tools/worktree-remove`.
 
-To install the Apple Silicon binary without Homebrew, download the archive from the [latest release](https://code.j4k.dev/j4k-oss/worktree-remove/releases/latest) and extract `worktree-remove` to a directory on your `PATH`.
+On Apple Silicon Macs running macOS 15 (Sequoia) or later, you can also download the archive from the [latest release](https://code.j4k.dev/j4k-oss/worktree-remove/releases/latest) and extract `worktree-remove` to a directory on your `PATH`. The binary is not notarized. If macOS blocks it, use the source install below instead.
 
 On Windows, or to install from source without Homebrew, use Rust and Cargo. From a checkout of the release you want, run:
 
@@ -28,20 +28,6 @@ cargo install --locked --path .
 worktree-remove --version
 ```
 
-## What it does
-
-Running `worktree-remove`:
-
-1.  Resolves the target worktree/directory (branch name, worktree path, or parent-directory name; supports `<repo>-<branch>` naming).
-2.  Checks if the worktree is registered with Git.
-3.  Safely handles "orphaned" directories (directories that exist but Git no longer recognizes as worktrees).
-4.  Checks for uncommitted changes (if registered) and, when it finds some or Git cannot check, asks "Remove anyway?" before proceeding.
-5.  Asks for a final confirmation to remove the registered worktree or orphaned directory (unless `--yes` or `--dry-run`).
-6.  If you are inside the target directory, warns and switches the process to the main worktree before removal (your shell directory does not change, so after removal it may still point to a directory that no longer exists).
-7.  Moves the directory to the system trash when possible (safer than `rm -rf`).
-8.  Unregisters that worktree with `git worktree remove`, without pruning other worktrees.
-9.  Reports the outcome when `--verbose` or `--dry-run` is used.
-
 ## Requirements
 
 - Git with `git worktree` support
@@ -49,9 +35,15 @@ Running `worktree-remove`:
 
 ## Usage
 
-Run this from any worktree of your project. You can remove a sibling worktree, or even the worktree you are currently in.
+Run `worktree-remove --help` for the available options. From any worktree of your project, pass a target or use `--interactive` to choose from a list. Only the selected worktrees are unregistered.
 
-By default, the CLI is quiet and requires an explicit target (non-interactive selection). Pass a target explicitly, or use `--interactive` to pick from a list. In a TTY it will still prompt for confirmations unless `--no-interactive`, `--yes`, or `--dry-run` is used. Use `--force` to bypass safety prompts around failures and uncommitted changes.
+Use `--dry-run` to preview a removal. Use `--quiet` to suppress notices such as batch totals.
+
+Before removing a worktree, the command asks for confirmation. Uncommitted changes or a failed Git status check trigger an extra question. `--yes` approves removal even then; `--force` skips the extra question but still requires final confirmation.
+
+If a registered worktree cannot be moved to trash, `--force` authorizes Git to delete it permanently. `--yes` alone also authorizes permanent deletion for a single registered worktree, but not for a batch.
+
+If you remove the worktree your shell is in, change to a surviving directory afterward: the command cannot change its parent shell's working directory.
 
 ### Interactive Mode (Recommended)
 
@@ -66,23 +58,16 @@ This allows you to select one or more worktrees to remove from a list. All selec
 
 ### Manual Mode
 
-You can also specify the worktree directly by:
+Select a registered worktree by branch, path, or directory name. For a detached HEAD, use the path or directory name. From the root of the linked worktree you want to remove, you can pass `.`.
 
-- branch name (for worktrees on a branch)
-- worktree path (works for detached HEAD worktrees)
-- directory name in the parent folder (useful when there's no branch)
-- `.` from the root of the linked worktree you want to remove
+Unregistered directories are looked up by name beside the main worktree, regardless of where you run the command. For example, if the main worktree is `project`, an orphaned sibling named `project-topic` can be selected as `project-topic` or `topic`. Its `.git` file must point into this repository. An explicit path can select an unregistered directory even if it has no connection to this repository. Check the target with `--dry-run` before moving it to trash.
 
-Note: If you pass a path that exists but isn't a registered worktree, it will be treated as an orphaned directory and moved to trash after confirmation. Path targets can point anywhere, so use caution when providing absolute or home-relative paths.
-A branch or directory name that matches no registered worktree is accepted only when the directory is an orphaned worktree of this repository, whose `.git` file points into this repository. Other directories are refused; pass their path to remove them.
 For safety, unregistered directories inside the main worktree are refused. If the repository uses a separate Git directory and Git cannot identify the main checkout from a linked worktree, run the command from the main checkout.
 Locked worktrees are refused too, even with `--force`; run `git worktree unlock <path>` first.
 
 ```bash
 worktree-remove <target...>
 ```
-
-The targeting modes above map onto concrete invocations; see [Examples](#examples) for the full command list.
 
 Detached HEAD example:
 
@@ -95,16 +80,6 @@ Sibling directory name example:
 ```bash
 worktree-remove my-app-test-29
 ```
-
-## Options
-
-- `-i, --interactive` interactively select worktrees to remove (multi-select)
-- `--no-interactive` disable all prompts and interactive selection
-- `-y, --yes` assume yes for all confirmation prompts
-- `-f, --force` skip safety prompts on failures and uncommitted changes (final confirmation still required unless `--yes` or `--dry-run`)
-- `--dry-run` show what would be removed without making changes
-- `--verbose` show detailed progress output
-- `--quiet` suppress non-error output
 
 ## Examples
 
@@ -129,7 +104,7 @@ worktree-remove --interactive
 ```
 
 ```bash
-# remove the worktree you are currently in
+# from a linked worktree's root, remove that worktree
 worktree-remove . --yes
 ```
 
@@ -144,11 +119,10 @@ Add to your `CLAUDE.md` or `AGENTS.md`:
 ```markdown
 # Rule: `worktree-remove` Usage
 
-Run `worktree-remove --help` to see the available options.
-
-Use `worktree-remove` when you need to safely remove Git worktrees.
-It handles uncommitted changes and orphaned directories, and moves
-directories to the system trash. If that move fails for a registered
+Use the installed `worktree-remove` command when you need to safely remove Git worktrees.
+Preview removals with `--dry-run`. `--yes` removes worktrees even when
+they contain uncommitted changes, without asking for confirmation.
+The command moves directories to the system trash. If that move fails for a registered
 worktree, `--force` (or `--yes` for a single worktree) lets Git delete
 it permanently; without them, removal asks first or fails.
 ```

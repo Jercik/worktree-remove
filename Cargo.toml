@@ -1,6 +1,6 @@
 [package]
 name = "worktree-remove"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2024"
 rust-version = "1.90.0"
 description = "Safely remove Git worktrees and move their directories to the system trash"
@@ -17,6 +17,7 @@ dunce = "1"
 pathdiff = "0.2"
 rayon = "1"
 same-file = "1"
+which = "8"
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.4"

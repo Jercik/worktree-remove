@@ -6,24 +6,26 @@ mod ui;
 use std::env;
 use std::process::ExitCode;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use ui::Cli;
 
 fn run(cli: &Cli) -> Result<()> {
     ui::install_interrupt_handler()?;
-    git::ensure_available()?;
-    let cwd = env::current_dir()?;
+    let git = git::Git::locate()?;
+    let cwd = env::current_dir().context(
+        "Cannot determine the current directory; switch to an existing checkout and retry",
+    )?;
     if cli.interactive && !cli.allow_prompt() {
         bail!(
-            "Interactive selection is disabled in non-interactive mode. Provide a target or re-run without CI/--no-interactive."
+            "Interactive selection requires a terminal on stdin and stderr with CI unset. Provide a target without --interactive instead."
         );
     }
     if !cli.interactive && cli.targets.is_empty() {
         bail!("Missing target worktree. Provide a target or use --interactive.");
     }
 
-    let repo = git::Repo::discover()?;
+    let repo = git.repo_at(&cwd)?;
     let selection;
     let inputs = if cli.interactive {
         if !cli.targets.is_empty() {
