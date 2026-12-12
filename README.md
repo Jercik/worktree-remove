@@ -6,7 +6,7 @@ Remove one or more Git worktrees, check for uncommitted changes, and move their 
 
 ## Install
 
-Version 2 runs without Node.js. If you installed an earlier version globally with npm or pnpm, uninstall it with the same package manager before switching. For example, run `npm uninstall -g @j4k-oss/worktree-remove` for the scoped npm package. Replace any `npx` invocation in your scripts with `worktree-remove`.
+Choose one installation method. Before switching from a global npm or pnpm install to Homebrew or a standalone binary, remove the old command with the same package manager, for example `npm uninstall -g @j4k-oss/worktree-remove`.
 
 On macOS or Linux, install with Homebrew:
 
@@ -19,7 +19,15 @@ worktree-remove --version
 
 To upgrade, run `brew update` followed by `brew upgrade j4k-oss/tools/worktree-remove`.
 
-On Apple Silicon Macs running macOS 15 (Sequoia) or later, you can also download the archive from the [latest release](https://code.j4k.dev/j4k-oss/worktree-remove/releases/latest) and extract `worktree-remove` to a directory on your `PATH`. The binary is not notarized. If macOS blocks it, use the source install below instead.
+To install a standalone binary, download the archive for your system from the [latest release](https://code.j4k.dev/j4k-oss/worktree-remove/releases/latest) and extract `worktree-remove` to a directory on your `PATH`:
+
+- Apple Silicon on macOS 15 or later: `aarch64-apple-darwin`
+- Linux with glibc on ARM64: `aarch64-unknown-linux-gnu`
+- Linux with glibc on x86-64: `x86_64-unknown-linux-gnu`
+
+The macOS binary is not notarized. If macOS blocks it, build from source instead.
+
+For a project install on those platforms, [configure the npm registry](https://code.j4k.dev/j4k-oss/npm-tools#install-a-published-tool), then run `pnpm add -D @j4k-oss/worktree-remove@^2.1.0` and `pnpm exec worktree-remove --version`.
 
 On Windows, or to install from source without Homebrew, use Rust and Cargo. From a checkout of the release you want, run:
 
@@ -129,7 +137,7 @@ it permanently; without them, removal asks first or fails.
 
 ## After a stable release
 
-After the Apple Silicon archive is published, follow the [Homebrew tap's update instructions](https://code.j4k.dev/j4k-oss/homebrew-tools#update-a-formula) to submit the versioned URL and SHA-256 together in a tap pull request.
+After the release archives are available, [update the Homebrew formula](https://code.j4k.dev/j4k-oss/homebrew-tools#update-a-formula) and [publish the new npm version](https://code.j4k.dev/j4k-oss/npm-tools#publish-a-new-version-of-a-tool).
 
 ## License
 

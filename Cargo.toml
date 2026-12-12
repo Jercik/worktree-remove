@@ -1,6 +1,6 @@
 [package]
 name = "worktree-remove"
-version = "2.0.1"
+version = "2.1.0"
 edition = "2024"
 rust-version = "1.90.0"
 description = "Safely remove Git worktrees and move their directories to the system trash"
@@ -8,6 +8,9 @@ license = "MIT"
 repository = "https://code.j4k.dev/j4k-oss/worktree-remove"
 readme = "README.md"
 publish = false
+
+[package.metadata.j4k]
+release-platform = ["darwin", "linux-gnu"]
 
 [dependencies]
 anyhow = "1"
