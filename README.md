@@ -45,7 +45,7 @@ worktree-remove --version
 
 Run `worktree-remove --help` for the available options. From any worktree of your project, pass a target or use `--interactive` to choose from a list. Only the selected worktrees are unregistered.
 
-Use `--dry-run` to preview a removal. Use `--quiet` to suppress notices such as batch totals.
+Use `--dry-run` to preview a removal. Use `--quiet` to show only errors and prompts. It hides warnings too, so `--yes --quiet` removes a worktree with uncommitted changes without mentioning them.
 
 Before removing a worktree, the command asks for confirmation. Uncommitted changes or a failed Git status check trigger an extra question. `--yes` approves removal even then; `--force` skips the extra question but still requires final confirmation.
 
@@ -70,8 +70,9 @@ Select a registered worktree by branch, path, or directory name. For a detached 
 
 Unregistered directories are looked up by name beside the main worktree, regardless of where you run the command. For example, if the main worktree is `project`, an orphaned sibling named `project-topic` can be selected as `project-topic` or `topic`. Its `.git` file must point into this repository. An explicit path can select an unregistered directory even if it has no connection to this repository. Check the target with `--dry-run` before moving it to trash.
 
-For safety, unregistered directories inside the main worktree are refused. If the repository uses a separate Git directory and Git cannot identify the main checkout from a linked worktree, run the command from the main checkout.
-Locked worktrees are refused too, even with `--force`; run `git worktree unlock <path>` first.
+For safety, unregistered directories inside the main worktree are refused. Locked worktrees are refused too, even with `--force`; run `git worktree unlock <path>` first.
+
+If the repository uses a separate Git directory and Git cannot identify the main checkout from a linked worktree, run the command from the main checkout.
 
 ```bash
 worktree-remove <target...>
@@ -137,7 +138,7 @@ it permanently; without them, removal asks first or fails.
 
 ## After a stable release
 
-After the release archives are available, [update the Homebrew formula](https://code.j4k.dev/j4k-oss/homebrew-tools#update-a-formula) and [publish the new npm version](https://code.j4k.dev/j4k-oss/npm-tools#publish-a-new-version-of-a-tool).
+After the release archives are available, [update the Homebrew formula](https://code.j4k.dev/j4k-oss/homebrew-tools#update-a-formula) and [publish the new npm version](https://code.j4k.dev/j4k-oss/npm-tools#publish-a-package).
 
 ## License
 
