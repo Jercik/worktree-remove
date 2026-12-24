@@ -148,12 +148,6 @@ fn strip_prefix<'a>(input: &'a OsStr, prefix: &str) -> Option<&'a OsStr> {
     }
 }
 
-enum Selection<'a> {
-    Registered(&'a Worktree),
-    Explicit(PathBuf),
-    Candidates(Vec<PathBuf>),
-}
-
 pub(crate) fn containing_worktree<'a>(repo: &'a Repo, path: &Path) -> Option<&'a Worktree> {
     repo.worktrees
         .iter()
@@ -161,22 +155,26 @@ pub(crate) fn containing_worktree<'a>(repo: &'a Repo, path: &Path) -> Option<&'a
         .max_by_key(|tree| tree.path.components().count())
 }
 
-fn select<'a>(repo: &'a Repo, cwd: &Path, input: &OsStr, explicit: bool) -> Result<Selection<'a>> {
+fn select_path(repo: &Repo, cwd: &Path, input: &OsStr) -> Result<PathBuf> {
+    let direct = input_path(input, cwd)?;
+    if let Some(tree) = by_path(repo, &direct) {
+        return Ok(tree.path.clone());
+    }
+    if Path::new(input) == Path::new(".")
+        && let Some(tree) = containing_worktree(repo, cwd)
+    {
+        let advice = below_root_advice(repo, tree, cwd)?;
+        bail!("'.' is below the root of a linked worktree. {advice}");
+    }
+    if !directory_exists(&direct)? {
+        bail!("No worktree or directory found at '{}'.", direct.display());
+    }
+    entry_path(&direct)
+}
+
+fn select_name(repo: &Repo, cwd: &Path, input: &OsStr) -> Result<PathBuf> {
     let label = input.to_string_lossy();
     let direct = input_path(input, cwd)?;
-    if explicit {
-        if let Some(tree) = by_path(repo, &direct) {
-            return Ok(Selection::Registered(tree));
-        }
-        if Path::new(input) == Path::new(".")
-            && let Some(tree) = containing_worktree(repo, cwd)
-        {
-            let advice = below_root_advice(repo, tree, cwd)?;
-            bail!("'.' is below the root of a linked worktree. {advice}");
-        }
-        return Ok(Selection::Explicit(direct));
-    }
-
     let branch = [
         "refs/heads/",
         "refs/remotes/origin/",
@@ -201,7 +199,7 @@ fn select<'a>(repo: &'a Repo, cwd: &Path, input: &OsStr, explicit: bool) -> Resu
             .iter()
             .find(|tree| tree.branch.as_deref() == Some(name))
         {
-            return Ok(Selection::Registered(tree));
+            return Ok(tree.path.clone());
         }
     }
 
@@ -225,7 +223,7 @@ fn select<'a>(repo: &'a Repo, cwd: &Path, input: &OsStr, explicit: bool) -> Resu
         .chain(&candidates)
         .find_map(|p| by_path(repo, p))
     {
-        return Ok(Selection::Registered(tree));
+        return Ok(tree.path.clone());
     }
     let basename = name_key(input);
     let mut matches = repo.worktrees.iter().filter(|tree| {
@@ -239,9 +237,19 @@ fn select<'a>(repo: &'a Repo, cwd: &Path, input: &OsStr, explicit: bool) -> Resu
                 "Multiple worktrees match '{label}'. Re-run with --interactive or pass a full path."
             );
         }
-        return Ok(Selection::Registered(tree));
+        return Ok(tree.path.clone());
     }
-    Ok(Selection::Candidates(candidates))
+    let path = existing_candidate(&candidates, input)?;
+    if by_path(repo, &path).is_none()
+        && path_key(&path) != path_key(&repo.main)
+        && !repo.has_linked_worktree(&path)?
+    {
+        bail!(
+            "'{}' matches '{label}' but is not a worktree of this repository. Pass its path to remove it anyway.",
+            path.display()
+        );
+    }
+    Ok(path)
 }
 
 fn directory_exists(path: &Path) -> Result<bool> {
@@ -254,7 +262,7 @@ fn directory_exists(path: &Path) -> Result<bool> {
     }
 }
 
-// Git records physical paths, but trashing an explicitly named symlink must move the link itself.
+// Git records physical paths, but trashing a symlink must move the link itself.
 fn physical_entry_path(path: &Path) -> Result<PathBuf> {
     if fs::symlink_metadata(path)?.is_symlink() {
         let parent = path.parent().context("Symlink has no parent directory")?;
@@ -448,32 +456,12 @@ pub(crate) fn resolve(repo: &Repo, cwd: &Path, inputs: &[OsString]) -> Result<Ve
             continue;
         }
         let explicit = is_path(input);
-        let (path, tree) = match select(repo, cwd, input, explicit)? {
-            Selection::Registered(tree) => (tree.path.clone(), Some(tree)),
-            Selection::Explicit(direct) => {
-                if !directory_exists(&direct)? {
-                    bail!("No worktree or directory found at '{}'.", direct.display());
-                }
-                let path = entry_path(&direct)?;
-                let tree = by_path(repo, &path);
-                (path, tree)
-            }
-            Selection::Candidates(paths) => {
-                let path = existing_candidate(&paths, input)?;
-                let tree = by_path(repo, &path);
-                if tree.is_none()
-                    && path_key(&path) != path_key(&repo.main)
-                    && !repo.has_linked_worktree(&path)?
-                {
-                    bail!(
-                        "'{}' matches '{}' but is not a worktree of this repository. Pass its path to remove it anyway.",
-                        path.display(),
-                        input.to_string_lossy()
-                    );
-                }
-                (path, tree)
-            }
+        let path = if explicit {
+            select_path(repo, cwd, input)?
+        } else {
+            select_name(repo, cwd, input)?
         };
+        let tree = by_path(repo, &path);
         if !seen.insert(path_key(&path)) {
             continue;
         }

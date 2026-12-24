@@ -54,7 +54,7 @@ pub(crate) struct Cli {
     #[arg(
         short,
         long,
-        help = "Assume yes for all confirmation prompts, including Git's permanent deletion of a single registered worktree if trash fails"
+        help = "Assume yes for all confirmation prompts, including the one that lets Git permanently delete a single registered worktree if trash fails"
     )]
     pub yes: bool,
     #[arg(
