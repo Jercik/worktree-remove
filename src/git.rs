@@ -135,7 +135,9 @@ pub(crate) fn normalize_git_path(path: &Path) -> PathBuf {
             .or_else(|| text.strip_prefix('/'))
     {
         let (drive, rest) = suffix.split_once('/').unwrap_or((suffix, ""));
-        if drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic() {
+        if let [letter] = drive.as_bytes()
+            && letter.is_ascii_alphabetic()
+        {
             return PathBuf::from(format!(
                 "{}:\\{}",
                 drive.to_ascii_uppercase(),

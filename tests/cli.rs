@@ -147,6 +147,44 @@ fn dot_below_a_linked_root_does_not_remove_either_directory() {
 }
 
 #[test]
+fn dot_inside_the_main_worktree_does_not_suggest_a_refused_removal() {
+    let repo = Repository::new();
+    let linked = repo.linked("topic", "app/.worktrees/topic");
+    let nested = linked.join("src");
+    fs::create_dir(&nested).unwrap();
+
+    let result = repo
+        .cli()
+        .current_dir(&nested)
+        .args(["--yes", "."])
+        .output()
+        .unwrap();
+    let stderr = diagnostics(&result, 1);
+    assert!(stderr.contains("to remove that worktree."), "{stderr}");
+    assert!(!stderr.contains("just this directory"), "{stderr}");
+}
+
+#[test]
+fn dot_below_a_locked_worktree_does_not_suggest_removing_it() {
+    let repo = Repository::new();
+    let linked = repo.linked("topic", "topic");
+    let nested = linked.join("src");
+    fs::create_dir(&nested).unwrap();
+    repo.git(&["worktree", "lock", "../topic"]);
+
+    let result = repo
+        .cli()
+        .current_dir(&nested)
+        .args(["--yes", "."])
+        .output()
+        .unwrap();
+    let stderr = diagnostics(&result, 1);
+    assert!(stderr.contains("git worktree unlock"), "{stderr}");
+    assert!(stderr.contains("just this directory"), "{stderr}");
+    assert!(!stderr.contains("to remove that worktree"), "{stderr}");
+}
+
+#[test]
 fn preview_deduplicates_a_branch_alias_and_path_and_keeps_untracked_changes() {
     let repo = Repository::new();
     let linked = repo.linked("feature/topic", "topic checkout");

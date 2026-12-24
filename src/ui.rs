@@ -51,12 +51,16 @@ pub(crate) struct Cli {
         help = "Disable all prompts and interactive selection"
     )]
     pub no_interactive: bool,
-    #[arg(short, long, help = "Assume yes for all confirmation prompts")]
+    #[arg(
+        short,
+        long,
+        help = "Assume yes for all confirmation prompts, including Git's permanent deletion of a single registered worktree if trash fails"
+    )]
     pub yes: bool,
     #[arg(
         short,
         long,
-        help = "Skip the uncommitted-changes prompt and allow Git to delete a registered worktree permanently if trash fails"
+        help = "Skip the prompt about uncommitted changes or a failed status check, and allow Git to delete a registered worktree permanently if trash fails"
     )]
     pub force: bool,
     #[arg(long, help = "Show what would be removed without making changes")]
@@ -202,7 +206,14 @@ impl Cli {
             if !indices.is_empty() {
                 return Ok(indices
                     .into_iter()
-                    .map(|index| worktrees[index].path.as_os_str().to_owned())
+                    .map(|index| {
+                        worktrees
+                            .get(index)
+                            .expect("a selected index names a listed worktree")
+                            .path
+                            .as_os_str()
+                            .to_owned()
+                    })
                     .collect());
             }
             write_prompt(format_args!(

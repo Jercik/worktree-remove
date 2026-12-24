@@ -150,6 +150,7 @@ fn strip_prefix<'a>(input: &'a OsStr, prefix: &str) -> Option<&'a OsStr> {
 
 enum Selection<'a> {
     Registered(&'a Worktree),
+    Explicit(PathBuf),
     Candidates(Vec<PathBuf>),
 }
 
@@ -170,13 +171,10 @@ fn select<'a>(repo: &'a Repo, cwd: &Path, input: &OsStr, explicit: bool) -> Resu
         if Path::new(input) == Path::new(".")
             && let Some(tree) = containing_worktree(repo, cwd)
         {
-            bail!(
-                "'.' is below the root of a linked worktree. Pass '{}' to remove that worktree, or '{}' to move just this directory to trash.",
-                tree.path.display(),
-                cwd.display()
-            );
+            let advice = below_root_advice(repo, tree, cwd)?;
+            bail!("'.' is below the root of a linked worktree. {advice}");
         }
-        return Ok(Selection::Candidates(vec![direct]));
+        return Ok(Selection::Explicit(direct));
     }
 
     let branch = [
@@ -257,17 +255,20 @@ fn directory_exists(path: &Path) -> Result<bool> {
 }
 
 // Git records physical paths, but trashing an explicitly named symlink must move the link itself.
-fn entry_path(path: &Path) -> Result<PathBuf> {
-    let resolved = if fs::symlink_metadata(path)?.is_symlink() {
+fn physical_entry_path(path: &Path) -> Result<PathBuf> {
+    if fs::symlink_metadata(path)?.is_symlink() {
         let parent = path.parent().context("Symlink has no parent directory")?;
-        dunce::canonicalize(parent)?.join(path.file_name().context("Symlink has no name")?)
+        Ok(dunce::canonicalize(parent)?.join(path.file_name().context("Symlink has no name")?))
     } else {
-        dunce::canonicalize(path)?
-    };
-    Ok(resolved)
+        Ok(dunce::canonicalize(path)?)
+    }
 }
 
-fn existing_candidate(paths: &[PathBuf], input: &OsStr, explicit: bool) -> Result<PathBuf> {
+fn entry_path(path: &Path) -> Result<PathBuf> {
+    physical_entry_path(path).with_context(|| format!("Cannot resolve '{}'", path.display()))
+}
+
+fn existing_candidate(paths: &[PathBuf], input: &OsStr) -> Result<PathBuf> {
     let mut found: Option<&Path> = None;
     for path in paths {
         if directory_exists(path)? {
@@ -283,13 +284,7 @@ fn existing_candidate(paths: &[PathBuf], input: &OsStr, explicit: bool) -> Resul
         }
     }
     match found {
-        Some(path) => {
-            entry_path(path).with_context(|| format!("Cannot resolve '{}'", path.display()))
-        }
-        None if explicit => bail!(
-            "No worktree or directory found at '{}'.",
-            paths[0].display()
-        ),
+        Some(path) => entry_path(path),
         None => bail!(
             "No worktree or directory found for '{}'.",
             input.to_string_lossy()
@@ -340,23 +335,38 @@ fn is_bare_checkout(
     }
 }
 
-fn check_safe(repo: &Repo, path: &Path, tree: Option<&Worktree>, present: bool) -> Result<()> {
+// An error means the path could not be inspected; `Some` says why removing it is refused.
+fn refusal(
+    repo: &Repo,
+    path: &Path,
+    tree: Option<&Worktree>,
+    present: bool,
+) -> Result<Option<String>> {
     if path.parent().is_none() {
-        bail!("Refusing to remove a filesystem root directory.");
+        return Ok(Some(
+            "Refusing to remove a filesystem root directory.".to_owned(),
+        ));
     }
     if path_key(path) == path_key(&repo.main) {
-        bail!("Refusing to remove the main worktree.");
+        return Ok(Some("Refusing to remove the main worktree.".to_owned()));
     }
     if within(&repo.main, path) {
-        bail!("Refusing to remove a directory containing the main worktree.");
+        return Ok(Some(
+            "Refusing to remove a directory containing the main worktree.".to_owned(),
+        ));
     }
     if tree.is_none() && within(path, &repo.main) {
-        bail!("Refusing to remove an unregistered directory inside the main worktree.");
+        return Ok(Some(
+            "Refusing to remove an unregistered directory inside the main worktree.".to_owned(),
+        ));
     }
     if within(repo.common(), path)
         || (within(path, repo.common()) && !is_bare_checkout(repo, path, tree, present)?)
     {
-        bail!("Refusing to remove the repository's Git metadata or a directory containing it.");
+        return Ok(Some(
+            "Refusing to remove the repository's Git metadata or a directory containing it."
+                .to_owned(),
+        ));
     }
     if let Some(locked) = repo
         .worktrees
@@ -369,13 +379,37 @@ fn check_safe(repo: &Repo, path: &Path, tree: Option<&Worktree>, present: bool) 
             .filter(|r| !r.is_empty())
             .map(|r| format!(" (reason: {r})"))
             .unwrap_or_default();
-        bail!(
+        return Ok(Some(format!(
             "Refusing to remove locked worktree '{}'{}. Unlock it with 'git worktree unlock' first.",
             locked.path.display(),
             suffix
-        );
+        )));
     }
-    Ok(())
+    Ok(None)
+}
+
+fn check_safe(repo: &Repo, path: &Path, tree: Option<&Worktree>, present: bool) -> Result<()> {
+    match refusal(repo, path, tree, present)? {
+        Some(refusal) => bail!(refusal),
+        None => Ok(()),
+    }
+}
+
+fn below_root_advice(repo: &Repo, tree: &Worktree, directory: &Path) -> Result<String> {
+    let worktree_refusal = refusal(repo, &tree.path, Some(tree), true)?;
+    let directory_refusal = refusal(repo, directory, None, true)?;
+    let worktree = tree.path.display();
+    let directory = directory.display();
+    Ok(match (worktree_refusal, directory_refusal) {
+        (None, None) => format!(
+            "Pass '{worktree}' to remove that worktree, or '{directory}' to move just this directory to trash."
+        ),
+        (None, Some(_)) => format!("Pass '{worktree}' to remove that worktree."),
+        (Some(refusal), None) => {
+            format!("{refusal} Pass '{directory}' to move just this directory to trash.")
+        }
+        (Some(refusal), Some(_)) => refusal,
+    })
 }
 
 pub(crate) fn verify_registrations(repo: &Repo, cwd: &Path, targets: &[Target]) -> Result<()> {
@@ -416,11 +450,18 @@ pub(crate) fn resolve(repo: &Repo, cwd: &Path, inputs: &[OsString]) -> Result<Ve
         let explicit = is_path(input);
         let (path, tree) = match select(repo, cwd, input, explicit)? {
             Selection::Registered(tree) => (tree.path.clone(), Some(tree)),
-            Selection::Candidates(paths) => {
-                let path = existing_candidate(&paths, input, explicit)?;
+            Selection::Explicit(direct) => {
+                if !directory_exists(&direct)? {
+                    bail!("No worktree or directory found at '{}'.", direct.display());
+                }
+                let path = entry_path(&direct)?;
                 let tree = by_path(repo, &path);
-                if !explicit
-                    && tree.is_none()
+                (path, tree)
+            }
+            Selection::Candidates(paths) => {
+                let path = existing_candidate(&paths, input)?;
+                let tree = by_path(repo, &path);
+                if tree.is_none()
                     && path_key(&path) != path_key(&repo.main)
                     && !repo.has_linked_worktree(&path)?
                 {
@@ -443,8 +484,7 @@ pub(crate) fn resolve(repo: &Repo, cwd: &Path, inputs: &[OsString]) -> Result<Ve
             bail!("Target '{}' is no longer a directory.", path.display());
         }
         if tree.is_some() && existed {
-            let physical = entry_path(&path)
-                .with_context(|| format!("Cannot resolve '{}'", path.display()))?;
+            let physical = entry_path(&path)?;
             if path_key(&physical) != path_key(&path) {
                 bail!(
                     "Registered worktree '{}' now resolves to '{}'; refusing removal.",
