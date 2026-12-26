@@ -110,6 +110,36 @@ fn help_and_version_do_not_need_a_repository_or_git() {
 }
 
 #[test]
+fn a_missing_git_path_reports_the_lookup_error() {
+    let repo = Repository::new();
+    let result = repo
+        .cli()
+        .env("WORKTREE_REMOVE_GIT_PATH", repo.path("no-git"))
+        .args(["--yes", "topic"])
+        .output()
+        .unwrap();
+    let stderr = diagnostics(&result, 1);
+    assert!(
+        stderr.contains("Check WORKTREE_REMOVE_GIT_PATH"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("cannot find binary path"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn version_exits_with_the_closed_pipe_status_when_its_reader_is_gone() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let result = Command::new(env!("CARGO_BIN_EXE_worktree-remove"))
+        .arg("--version")
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert_eq!(diagnostics(&result, 141), "");
+}
+
+#[test]
 fn missing_target_and_redirected_interactive_selection_are_not_authorization() {
     let repo = Repository::new();
     let missing = repo.run(&["--yes"]);
@@ -222,7 +252,10 @@ fn a_status_failure_is_not_a_clean_worktree() {
 
     let removal = repo.run(&["topic"]);
     let stderr = diagnostics(&removal, 1);
-    assert!(stderr.contains("unreadable"), "{stderr}");
+    assert!(
+        stderr.replace('\\', "/").contains("../unreadable"),
+        "{stderr}"
+    );
     assert!(stderr.contains("uncommitted changes"), "{stderr}");
     assert!(stderr.to_lowercase().contains("index"), "{stderr}");
     assert!(repo.worktrees().contains("branch refs/heads/topic\n"));
@@ -238,11 +271,24 @@ fn dirty_batch_refuses_before_final_confirmation_when_stdin_is_redirected() {
     let result = repo.run(&["first", "second"]);
     let stderr = diagnostics(&result, 1);
     assert!(
-        stderr.contains("1 worktree has uncommitted changes: first"),
+        stderr
+            .replace('\\', "/")
+            .contains("1 worktree has uncommitted changes: ../first"),
         "{stderr}"
     );
-    assert!(stderr.contains("--yes or --dry-run"), "{stderr}");
+    assert!(
+        stderr.contains("Preview with --dry-run") && stderr.contains("Use --yes"),
+        "{stderr}"
+    );
     assert!(!stderr.contains("--force"), "{stderr}");
+    assert!(!stderr.contains("permanent deletion"), "{stderr}");
+    let aliases = repo.run(&["--quiet", "first", "../first"]);
+    let retry = diagnostics(&aliases, 1);
+    assert!(
+        retry.contains("--yes also permits permanent deletion by Git")
+            && retry.contains("omit --quiet"),
+        "{retry}"
+    );
     assert!(!stderr.contains("[y/N]"), "{stderr}");
     assert_eq!(
         fs::read_to_string(first.join("draft")).unwrap(),
@@ -260,7 +306,12 @@ fn force_does_not_authorize_final_confirmation() {
 
     let result = repo.run(&["--force", "--no-interactive", "first", "second"]);
     let stderr = diagnostics(&result, 1);
-    assert!(stderr.contains("--yes"), "{stderr}");
+    assert!(
+        stderr.contains("Confirmation required.")
+            && stderr.contains("--yes")
+            && stderr.contains("permanently"),
+        "{stderr}"
+    );
     assert_eq!(fs::read_to_string(first.join("draft")).unwrap(), "keep me");
     assert!(second.join(".git").is_file());
     let worktrees = repo.worktrees();
@@ -331,7 +382,8 @@ fn a_named_orphan_must_belong_to_this_repository_but_explicit_paths_need_not() {
 
     let by_name = repo.run(&["--dry-run", "other"]);
     assert!(diagnostics(&by_name, 1).contains("not a worktree"));
-    let by_path = repo.run(&["--dry-run", "../other"]);
+    let by_path = repo.run(&["--dry-run", "topic", "../other"]);
+    assert!(diagnostics(&by_path, 0).contains("Would remove 2 of 2 targets."));
     assert!(diagnostics(&by_path, 0).contains("unregistered directory 'other'"));
 }
 
@@ -429,7 +481,14 @@ fn a_preview_from_inside_the_target_warns_without_changing_it() {
     let main = dunce::canonicalize(&repo.main).unwrap();
     let destination = main.display().to_string().replace('\\', "/");
     assert!(
-        stderr.contains("Current directory is inside 'worktree'"),
+        stderr.contains(&format!(
+            "Current directory is inside '{}'",
+            dunce::canonicalize(&target)
+                .unwrap()
+                .display()
+                .to_string()
+                .replace('\\', "/")
+        )),
         "{stderr}"
     );
     assert!(
@@ -462,6 +521,33 @@ fn follows_a_symlinked_parent_but_never_follows_the_final_symlink() {
 
     let main_alias = repo.run(&["--dry-run", "../alias/app"]);
     assert!(diagnostics(&main_alias, 1).contains("main worktree"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_git_probe_reports_the_launchers_diagnostic() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repository::new();
+    let launcher = repo.path("fixture-git");
+    fs::write(
+        &launcher,
+        "#!/bin/sh\n[ \"$1\" = --version ] || exit 77\necho missing-runtime >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    let result = repo
+        .cli()
+        .env("WORKTREE_REMOVE_GIT_PATH", launcher)
+        .args(["--yes", "topic"])
+        .output()
+        .unwrap();
+    let stderr = diagnostics(&result, 1);
+    assert!(
+        stderr.contains("Check WORKTREE_REMOVE_GIT_PATH"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("fixture-git' --version"), "{stderr}");
+    assert!(stderr.contains("missing-runtime"), "{stderr}");
 }
 
 #[cfg(unix)]
@@ -568,6 +654,56 @@ mod freedesktop_trash {
     }
 
     #[test]
+    fn an_unwritable_dirty_worktree_warning_stops_removal() {
+        let repo = Repository::new();
+        let target = repo.linked("topic", "topic");
+        fs::write(target.join("draft"), "keep").unwrap();
+        fs::create_dir(repo.path("data")).unwrap();
+        let result = repo
+            .cli()
+            .args(["--yes", "topic"])
+            .stderr(fs::File::open("/dev/null").unwrap())
+            .status()
+            .unwrap();
+        assert_eq!(result.code(), Some(1));
+        assert!(target.join("draft").is_file());
+        assert!(repo.worktrees().contains("branch refs/heads/topic\n"));
+    }
+
+    #[test]
+    fn an_unwritable_warning_keeps_the_current_worktree() {
+        let repo = Repository::new();
+        let target = repo.linked("topic", "topic");
+        fs::create_dir(repo.path("data")).unwrap();
+        let result = repo
+            .cli()
+            .current_dir(&target)
+            .args(["--yes", "."])
+            .stderr(fs::File::open("/dev/null").unwrap())
+            .status()
+            .unwrap();
+        assert_eq!(result.code(), Some(1));
+        assert!(target.join(".git").is_file());
+        assert!(repo.worktrees().contains("branch refs/heads/topic\n"));
+    }
+
+    #[test]
+    fn an_unwritable_fallback_warning_prevents_permanent_deletion() {
+        let repo = Repository::new();
+        let target = repo.linked("topic", "topic");
+        block_trash(&repo);
+        let result = repo
+            .cli()
+            .args(["--yes", "topic"])
+            .stderr(fs::File::open("/dev/null").unwrap())
+            .status()
+            .unwrap();
+        assert_eq!(result.code(), Some(1));
+        assert!(target.join(".git").is_file());
+        assert!(repo.worktrees().contains("branch refs/heads/topic\n"));
+    }
+
+    #[test]
     fn successful_removal_leaves_dirty_files_recoverable_in_trash() {
         let repo = Repository::new();
         let target = repo.linked("topic", "local changes");
@@ -596,8 +732,17 @@ mod freedesktop_trash {
 
         let result = repo.run(&["--yes", "topic", "gone"]);
         let stderr = diagnostics(&result, 1);
-        assert!(stderr.contains("keep"), "{stderr}");
-        assert!(stderr.contains("--force"), "{stderr}");
+        let path = keep.display();
+        assert!(
+            stderr.contains(&format!("Failed to remove '{path}'")),
+            "{stderr}"
+        );
+        assert!(stderr.contains(&format!("Failed: {path}")), "{stderr}");
+        assert!(
+            stderr.contains("omit both --yes and --force")
+                && stderr.contains("only this explicit path"),
+            "{stderr}"
+        );
         assert!(stderr.contains("1 of 2"), "{stderr}");
         assert_eq!(
             fs::read_to_string(keep.join("draft")).unwrap(),
@@ -692,11 +837,18 @@ fn dirty_targets_share_one_warning_and_declining_final_confirmation_keeps_both()
         .unwrap();
     let transcript = String::from_utf8(transcript).unwrap();
     assert!(
-        transcript.contains("2 worktrees have uncommitted changes: first, second"),
+        transcript.contains("2 worktrees have uncommitted changes: ../first, ../second"),
         "{transcript}"
     );
-    assert!(transcript.contains("Remove anyway?"), "{transcript}");
-    assert!(transcript.contains("Remove 2 worktrees?"), "{transcript}");
+    assert_eq!(
+        transcript.matches("uncommitted changes").count(),
+        1,
+        "{transcript}"
+    );
+    let (_, after_warning) = transcript
+        .split_once("Remove anyway?")
+        .unwrap_or_else(|| panic!("{transcript}"));
+    assert!(after_warning.contains("Remove 2 targets?"), "{transcript}");
     assert_eq!(transcript.matches("[y/N]").count(), 2, "{transcript}");
     assert!(transcript.contains("cancelled"), "{transcript}");
     assert_eq!(
@@ -759,6 +911,51 @@ fn a_closed_diagnostic_pipe_does_not_prevent_unregistering() {
 
 #[cfg(unix)]
 #[test]
+fn an_empty_picker_must_be_able_to_explain_why() {
+    use nix::pty::openpty;
+    use nix::unistd::ttyname;
+    use std::fs::File;
+
+    let repo = Repository::new();
+    let pty = openpty(None, None).unwrap();
+    use std::io::{BufRead, BufReader, Write};
+    let mut writable = File::from(pty.slave);
+    let mut terminal = File::from(pty.master);
+    let success = repo
+        .cli()
+        .args(["--interactive", "topic"])
+        .stdin(writable.try_clone().unwrap())
+        .stderr(writable.try_clone().unwrap())
+        .output()
+        .unwrap();
+    assert!(success.status.success(), "{success:?}");
+    writable.write_all(b"\x1e").unwrap();
+    let mut transcript = Vec::new();
+    BufReader::new(&mut terminal)
+        .read_until(0x1e, &mut transcript)
+        .unwrap();
+    let transcript = String::from_utf8(transcript).unwrap();
+    assert!(
+        transcript.contains("Ignoring target 'topic'"),
+        "{transcript}"
+    );
+    assert!(
+        transcript.contains("No removable worktrees found"),
+        "{transcript}"
+    );
+    let read_only = File::open(ttyname(&writable).unwrap()).unwrap();
+    let result = repo
+        .cli()
+        .arg("--interactive")
+        .stdin(writable)
+        .stderr(read_only)
+        .status()
+        .unwrap();
+    assert_eq!(result.code(), Some(1));
+}
+
+#[cfg(unix)]
+#[test]
 fn an_answer_cannot_authorize_an_invisible_confirmation() {
     use nix::pty::openpty;
     use nix::unistd::ttyname;
@@ -783,4 +980,44 @@ fn an_answer_cannot_authorize_an_invisible_confirmation() {
     assert_eq!(result.code(), Some(1));
     assert!(linked.join(".git").is_file());
     assert!(repo.worktrees().contains("branch refs/heads/topic\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn version_reports_an_unwritable_stdout() {
+    let output = Command::new(env!("CARGO_BIN_EXE_worktree-remove"))
+        .arg("--version")
+        .stdout(fs::File::open("/dev/null").unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Could not write to stdout"));
+}
+
+#[cfg(unix)]
+#[test]
+fn help_exits_with_the_closed_pipe_status_when_its_reader_is_gone() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = Command::new(env!("CARGO_BIN_EXE_worktree-remove"))
+        .arg("--help")
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert_eq!(diagnostics(&output, 141), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unwritable_preview_is_a_failure() {
+    let repo = Repository::new();
+    let linked = repo.linked("topic", "topic");
+    let result = repo
+        .cli()
+        .args(["--dry-run", "topic"])
+        .stderr(fs::File::open("/dev/null").unwrap())
+        .status()
+        .unwrap();
+    assert_eq!(result.code(), Some(1));
+    assert!(linked.join(".git").is_file());
 }

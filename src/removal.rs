@@ -15,10 +15,10 @@ fn warnings(targets: &[Target]) -> Vec<String> {
     for target in targets {
         match &target.changes {
             Changes::Clean => {}
-            Changes::Dirty => dirty.push(target.name.as_str()),
+            Changes::Dirty => dirty.push(target.display.as_str()),
             Changes::Unknown(reason) => warnings.push(format!(
                 "Could not check '{}' for uncommitted changes: {reason}",
-                target.name
+                target.display
             )),
         }
     }
@@ -52,6 +52,40 @@ fn describe(target: &Target) -> String {
     )
 }
 
+#[derive(Clone, Copy)]
+enum TrashFallback {
+    Refuse,
+    Confirm,
+    Force,
+}
+
+impl TrashFallback {
+    fn for_selection(cli: &Cli, targets: &[Target]) -> Self {
+        if !targets.iter().any(|target| target.registered) {
+            Self::Refuse
+        } else if cli.force {
+            Self::Force
+        } else if targets.len() == 1 {
+            Self::Confirm
+        } else {
+            Self::Refuse
+        }
+    }
+
+    fn retry_advice(self) -> String {
+        let warning = match self {
+            Self::Confirm => " If trash fails, --yes also permits permanent deletion by Git.",
+            Self::Force => {
+                " With --force, Git may permanently delete registered worktrees if trash fails."
+            }
+            Self::Refuse => "",
+        };
+        format!(
+            "Preview with --dry-run and omit --quiet. Check stderr.{warning} Use --yes to approve without prompts."
+        )
+    }
+}
+
 pub(crate) fn run(cli: &Cli, repo: &Repo, cwd: &Path, targets: &[Target]) -> Result<()> {
     let Some(first) = targets.first() else {
         bail!("No valid targets to remove.");
@@ -68,6 +102,8 @@ pub(crate) fn run(cli: &Cli, repo: &Repo, cwd: &Path, targets: &[Target]) -> Res
         }
     }
 
+    let fallback = TrashFallback::for_selection(cli, targets);
+    let retry = fallback.retry_advice();
     let warnings = warnings(targets);
     if !warnings.is_empty() {
         let confirmation = if cli.force {
@@ -76,15 +112,13 @@ pub(crate) fn run(cli: &Cli, repo: &Repo, cwd: &Path, targets: &[Target]) -> Res
             let warning = warnings.join("\n");
             cli.confirm(
                 &format!("{warning}\nRemove anyway?"),
-                &format!(
-                    "{warning}\nRe-run with --yes or --dry-run to proceed in non-interactive mode."
-                ),
+                &format!("{warning}\n{retry}"),
             )?
         };
         match confirmation {
             Confirmation::AssumedYes => {
                 for warning in warnings {
-                    cli.warn(&warning);
+                    cli.warn(&warning)?;
                 }
             }
             Confirmation::Declined => {
@@ -99,7 +133,8 @@ pub(crate) fn run(cli: &Cli, repo: &Repo, cwd: &Path, targets: &[Target]) -> Res
     let main = repo.main.display();
     if let Some(target) = switch {
         let verb = if cli.dry_run { "would" } else { "will" };
-        cli.warn(&format!("Current directory is inside '{}'. The command {verb} switch to '{main}' before removing it, and your shell directory will not change.", target.name));
+        let name = &target.display;
+        cli.warn(&format!("Current directory is inside '{name}'. The command {verb} switch to '{main}' before removing '{name}'. Your shell stays in its current directory."))?;
     }
     let question = if targets.len() == 1 {
         format!("Remove {}?", describe(first))
@@ -108,12 +143,9 @@ pub(crate) fn run(cli: &Cli, repo: &Repo, cwd: &Path, targets: &[Target]) -> Res
             .iter()
             .map(|target| format!("  {}", describe(target)))
             .collect();
-        format!("Remove {} worktrees?\n{}", targets.len(), lines.join("\n"))
+        format!("Remove {} targets?\n{}", targets.len(), lines.join("\n"))
     };
-    match cli.confirm(
-        &question,
-        "Confirmation required. Re-run with --yes or --dry-run to proceed in non-interactive mode.",
-    )? {
+    match cli.confirm(&question, &format!("Confirmation required. {retry}"))? {
         Confirmation::PromptedYes => crate::target::verify_registrations(repo, cwd, targets)?,
         Confirmation::AssumedYes => {}
         Confirmation::Declined => {
@@ -123,22 +155,22 @@ pub(crate) fn run(cli: &Cli, repo: &Repo, cwd: &Path, targets: &[Target]) -> Res
     }
     if switch.is_some() {
         if cli.dry_run {
-            cli.info(&format!(
+            cli.preview(&format!(
                 "Would switch process working directory to '{main}' before removal."
-            ));
-            cli.warn(&format!("Dry run only. In a real run, your shell may still point to the removed directory. Switch it to '{main}' or another existing path."));
+            ))?;
+            cli.warn(&format!("Dry run only. In a real run, your shell may still point to the removed directory. Switch it to '{main}' or another existing path."))?;
         } else {
             env::set_current_dir(&repo.main).with_context(|| {
                 format!("Could not switch working directory to main worktree '{main}'")
             })?;
-            cli.info(&format!(
+            cli.progress(&format!(
                 "Switched process working directory to '{main}' before removal."
             ));
-            cli.warn(&format!("After removal, your shell may still point to a removed directory. Switch it to '{main}' or another existing path."));
+            cli.warn(&format!("After removal, your shell may still point to a removed directory. Switch it to '{main}' or another existing path."))?;
         }
     }
     if targets.len() == 1 {
-        return remove(cli, repo, first, false);
+        return remove(cli, repo, first, false, fallback);
     }
     let workers = rayon::ThreadPoolBuilder::new()
         .num_threads(4.min(targets.len()))
@@ -146,26 +178,18 @@ pub(crate) fn run(cli: &Cli, repo: &Repo, cwd: &Path, targets: &[Target]) -> Res
     let results: Vec<_> = workers.install(|| {
         targets
             .par_iter()
-            .map(|target| remove(cli, repo, target, true))
+            .map(|target| remove(cli, repo, target, true, fallback))
             .collect()
     });
     let mut failures = Vec::new();
     for (target, result) in targets.iter().zip(results) {
         if let Err(error) = result {
-            cli.error(&format!("Failed to remove '{}': {error:#}", target.name));
-            failures.push(target.name.as_str());
+            let path = target.path.display().to_string();
+            cli.error(&format!("Failed to remove '{path}': {error:#}"));
+            failures.push(path);
         }
     }
-    let verb = if cli.dry_run {
-        "Would remove"
-    } else {
-        "Removed"
-    };
-    cli.notice(&format!(
-        "{verb} {} of {} worktrees.",
-        targets.len() - failures.len(),
-        targets.len()
-    ));
+    cli.batch_summary(targets.len() - failures.len(), targets.len())?;
     if !failures.is_empty() {
         bail!("Failed: {}", failures.join(", "));
     }
@@ -198,28 +222,34 @@ fn move_to_trash(path: &Path) -> Result<()> {
     Ok(trash::delete(path)?)
 }
 
-fn remove(cli: &Cli, repo: &Repo, target: &Target, batch: bool) -> Result<()> {
+fn remove(
+    cli: &Cli,
+    repo: &Repo,
+    target: &Target,
+    batch: bool,
+    fallback: TrashFallback,
+) -> Result<()> {
     let path = target.path.display();
     let name = &target.name;
     let prefix = if batch {
-        format!("[{name}] ")
+        format!("[{path}] ")
     } else {
         String::new()
     };
-    let info = |message: &str| cli.info(&format!("{prefix}{message}"));
-    info(&format!("Removing {} '{name}'...", target.status));
+    let title = format!("{prefix}Removing {} '{name}'...", target.status);
+    cli.announce(&title)?;
     let present = target.verify_entry()?;
     if cli.dry_run {
         if present {
-            info(&format!("Would move '{path}' to trash."));
+            cli.preview(&format!("{prefix}Would move '{path}' to trash."))?;
         }
         if target.registered {
-            info(&format!("Would unregister '{path}' from Git."));
+            cli.preview(&format!("{prefix}Would unregister '{path}' from Git."))?;
         }
-        info("Done.");
-        return Ok(());
+        return cli.preview(&format!("{prefix}Done."));
     }
 
+    let info = |message: &str| cli.progress(&format!("{prefix}{message}"));
     let mut delete_with_git = false;
     if present {
         info("Moving directory to trash...");
@@ -229,22 +259,25 @@ fn remove(cli: &Cli, repo: &Repo, target: &Target, batch: bool) -> Result<()> {
                 if !target.registered {
                     bail!("Could not move directory to trash: {error:#}. Remove manually.");
                 }
-                if batch && !cli.force {
-                    bail!(
-                        "Could not move directory '{name}' to trash: {error:#}. Re-run with --force to allow Git to permanently delete it."
-                    );
-                }
-                let question = format!(
-                    "Could not move directory '{name}' to trash: {error:#}. Proceed with unregistering anyway? (Git may permanently delete it)"
-                );
-                if !cli.force && cli.confirm(&question,
-                    "Trash move failed. Re-run with --yes to let Git permanently delete this worktree.")? == Confirmation::Declined {
-                    cli.notice("Removal cancelled.");
-                    return Ok(());
+                match fallback {
+                    TrashFallback::Refuse => bail!(
+                        "Could not move directory '{path}' to trash: {error:#}. Preview only this explicit path with --dry-run and omit --quiet. When retrying this target alone, omit both --yes and --force unless you accept permanent deletion by Git."
+                    ),
+                    TrashFallback::Confirm => {
+                        let question = format!(
+                            "Could not move directory '{path}' to trash: {error:#}. Proceed with unregistering anyway? (Git may permanently delete it)"
+                        );
+                        if cli.confirm(&question,
+                            "Trash move failed. Re-run with --yes to let Git permanently delete this worktree.")? == Confirmation::Declined {
+                            cli.notice("Removal cancelled.");
+                            return Ok(());
+                        }
+                    }
+                    TrashFallback::Force => {}
                 }
                 delete_with_git = target.verify_entry()?;
                 if delete_with_git {
-                    cli.warn(&format!("{prefix}Could not move directory to trash: {error:#}. Git may permanently delete it."));
+                    cli.warn(&format!("{prefix}Could not move directory to trash: {error:#}. Git may permanently delete it."))?;
                 }
             }
         }

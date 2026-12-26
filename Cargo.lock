@@ -744,8 +744,9 @@ dependencies = [
 
 [[package]]
 name = "worktree-remove"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
+ "anstream",
  "anyhow",
  "clap",
  "ctrlc",

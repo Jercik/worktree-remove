@@ -1,6 +1,6 @@
 [package]
 name = "worktree-remove"
-version = "2.1.1"
+version = "2.1.2"
 edition = "2024"
 rust-version = "1.90.0"
 description = "Safely remove Git worktrees and move their directories to the system trash"
@@ -13,6 +13,7 @@ publish = false
 release-platform = ["darwin", "linux-gnu"]
 
 [dependencies]
+anstream = "1"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 dialoguer = { version = "0.12", default-features = false }

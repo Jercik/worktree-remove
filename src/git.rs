@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -64,28 +64,32 @@ fn configured_executable() -> OsString {
 impl Git {
     pub(crate) fn locate() -> Result<Self> {
         let name = configured_executable();
-        if let Ok(path) = which::which(&name)
-            && let Some(parent) = path.parent()
-            && let Some(filename) = path.file_name()
-            && let Ok(directory) = dunce::canonicalize(parent)
-            && let launcher = directory.join(filename)
-            && let Ok(resolved) = dunce::canonicalize(&launcher)
-            && Command::new(&launcher)
-                .arg("--version")
-                .output()
-                .is_ok_and(|output| output.status.success())
-        {
-            return Ok(Self { launcher, resolved });
-        }
-        if name == "git" {
-            bail!(
+        Self::from_executable(&name).with_context(|| {
+            if name == "git" {
                 "Git is required. Install Git or set WORKTREE_REMOVE_GIT_PATH to a git executable."
-            );
-        }
-        bail!(
-            "Git is required. Check WORKTREE_REMOVE_GIT_PATH ('{}') or install Git.",
-            name.display()
-        );
+                    .to_owned()
+            } else {
+                format!(
+                    "Git is required. Check WORKTREE_REMOVE_GIT_PATH ('{}') or unset it to use git from PATH.",
+                    name.display()
+                )
+            }
+        })
+    }
+
+    fn from_executable(name: &OsStr) -> Result<Self> {
+        let path = which::which(name)?;
+        let parent = path.parent().context("The executable has no directory")?;
+        let filename = path.file_name().context("The executable has no name")?;
+        let launcher = dunce::canonicalize(parent)
+            .with_context(|| format!("Could not resolve Git directory '{}'", parent.display()))?
+            .join(filename);
+        let resolved = dunce::canonicalize(&launcher).with_context(|| {
+            format!("Could not resolve Git executable '{}'", launcher.display())
+        })?;
+        run(Command::new(&launcher).arg("--version"))
+            .with_context(|| format!("Could not run '{}' --version", launcher.display()))?;
+        Ok(Self { launcher, resolved })
     }
 
     pub(crate) fn executable_paths(&self) -> [&Path; 2] {
@@ -112,7 +116,7 @@ fn run(command: &mut Command) -> Result<Vec<u8>> {
 
 #[cfg(unix)]
 fn os_string_from_git(bytes: &[u8]) -> Result<OsString> {
-    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    use std::os::unix::ffi::OsStrExt;
     Ok(OsStr::from_bytes(bytes).to_owned())
 }
 
@@ -525,7 +529,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn lists_worktree_on_non_utf8_branch() -> Result<()> {
-        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        use std::os::unix::ffi::OsStrExt;
         let git = Git::locate()?;
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;

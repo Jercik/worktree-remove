@@ -28,21 +28,21 @@ use crate::target::{containing_worktree, within};
 
 Notes:
   Requires git. Override the path with WORKTREE_REMOVE_GIT_PATH.
-  Output is quiet by default; use --verbose or --dry-run for details.
+  Warnings and batch summaries appear by default. Use --verbose for progress or --dry-run for a preview.
   If inside a target directory, the process switches to the main worktree before removal.
-  In CI or non-interactive shells, pass --yes or --dry-run."
+  In CI or non-interactive shells, supply targets without --interactive. Use --dry-run to preview on stderr or --yes to approve removal."
 )]
 pub(crate) struct Cli {
     #[arg(
         value_name = "TARGET",
-        help = "Branch names, worktree paths, or directory names of worktrees to remove"
+        help = "Branch names, directory names or paths to remove. Prefix a relative path with ./ to avoid matching a branch first. A name starting with a dot counts as an explicit path. An explicit path can move an unrelated directory to trash. Preview with --dry-run and omit --quiet. Check for local changes yourself in targets labeled 'unregistered directory' or 'orphaned directory'."
     )]
     pub targets: Vec<OsString>,
     #[arg(
         short,
         long,
         overrides_with = "no_interactive",
-        help = "Interactively select worktrees to remove"
+        help = "Choose worktrees from a list. Ignores all command-line targets. Requires a terminal on stdin and stderr with CI unset."
     )]
     pub interactive: bool,
     #[arg(
@@ -54,7 +54,7 @@ pub(crate) struct Cli {
     #[arg(
         short,
         long,
-        help = "Assume yes for all confirmation prompts, including the one that lets Git permanently delete a single registered worktree if trash fails"
+        help = "Approve all confirmation prompts. If trash fails, --yes alone allows permanent deletion by Git only when the sole target is a registered worktree. Multiple names for the same worktree count once."
     )]
     pub yes: bool,
     #[arg(
@@ -63,11 +63,14 @@ pub(crate) struct Cli {
         help = "Skip the prompt about uncommitted changes or a failed status check, and allow Git to delete a registered worktree permanently if trash fails"
     )]
     pub force: bool,
-    #[arg(long, help = "Show what would be removed without making changes")]
+    #[arg(long, help = "Preview removals on stderr without making changes")]
     pub dry_run: bool,
     #[arg(long, help = "Show detailed progress output")]
     pub verbose: bool,
-    #[arg(long, help = "Suppress non-error output")]
+    #[arg(
+        long,
+        help = "Hide progress, notices, warnings and dry-run previews. Use --no-interactive to disable prompts."
+    )]
     pub quiet: bool,
 }
 
@@ -80,13 +83,27 @@ pub(crate) enum Confirmation {
 
 static SELECTING: AtomicBool = AtomicBool::new(false);
 
+pub(crate) fn write_diagnostic(message: fmt::Arguments<'_>) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "a failed stderr write leaves nowhere to report it, and must not stop a removal or Ctrl-C"
+    )]
+    let _ = writeln!(io::stderr().lock(), "{message}");
+}
+
+fn report_unrestored_terminal<E: fmt::Display>(result: Result<(), E>) {
+    if let Err(error) = result {
+        write_diagnostic(format_args!("Could not restore the terminal: {error}"));
+    }
+}
+
 fn interrupted() -> ! {
     static REPORT: Once = Once::new();
     REPORT.call_once(|| {
         if SELECTING.load(Ordering::SeqCst) {
-            let _ = Term::stderr().show_cursor();
+            report_unrestored_terminal(Term::stderr().show_cursor());
         }
-        let _ = writeln!(io::stderr().lock(), "\nInterrupted");
+        write_diagnostic(format_args!("\nInterrupted"));
     });
     process::exit(130);
 }
@@ -107,7 +124,7 @@ pub(crate) fn install_interrupt_handler() -> Result<()> {
                 if SELECTING.load(Ordering::SeqCst)
                     && let Some(mode) = &terminal_mode
                 {
-                    let _ = tcsetattr(io::stdin(), SetArg::TCSANOW, mode);
+                    report_unrestored_terminal(tcsetattr(io::stdin(), SetArg::TCSANOW, mode));
                 }
                 interrupted();
             }
@@ -154,7 +171,7 @@ impl Cli {
     pub fn select(&self, repo: &Repo, cwd: &Path) -> Result<Vec<OsString>> {
         let mut worktrees: Vec<_> = repo.worktrees.iter().collect();
         if worktrees.is_empty() {
-            self.warn("No removable worktrees found. The main worktree is not selectable.");
+            self.warn("No removable worktrees found. The main worktree is not selectable.")?;
             return Ok(Vec::new());
         }
         worktrees.sort_by(|a, b| sort_key(a).cmp(sort_key(b)));
@@ -188,7 +205,9 @@ impl Cli {
         let term = Term::stderr();
         loop {
             if term.size().0 < 3 {
-                bail!("Terminal is too short to show worktrees. Enlarge it or pass a target.");
+                bail!(
+                    "Terminal is too short to show worktrees. Enlarge it or pass a target without -i or --interactive."
+                );
             }
             SELECTING.store(true, Ordering::SeqCst);
             let result = selector.clone().interact_on(&term);
@@ -199,10 +218,10 @@ impl Cli {
                 other => other,
             };
             SELECTING.store(false, Ordering::SeqCst);
-            if indices.is_err() {
-                term.show_cursor()?;
-            }
-            let indices = indices.context("Could not select worktrees")?;
+            let indices = match indices {
+                Ok(indices) => indices,
+                Err(error) => return Err(selection_error(error, term.show_cursor())),
+            };
             if !indices.is_empty() {
                 return Ok(indices
                     .into_iter()
@@ -222,43 +241,89 @@ impl Cli {
         }
     }
 
-    pub fn info(&self, message: &str) {
-        if !self.quiet && (self.verbose || self.dry_run) {
-            let prefix = if self.dry_run { "DRY RUN: " } else { "" };
-            let _ = writeln!(io::stderr().lock(), "{prefix}{message}");
+    pub fn preview(&self, message: &str) -> Result<()> {
+        if !self.quiet {
+            write_stderr(format_args!("DRY RUN: {message}\n"))
+                .context("Could not display preview")?;
+        }
+        Ok(())
+    }
+
+    pub fn announce(&self, message: &str) -> Result<()> {
+        if self.dry_run {
+            return self.preview(message);
+        }
+        self.progress(message);
+        Ok(())
+    }
+
+    pub fn batch_summary(&self, successful: usize, total: usize) -> Result<()> {
+        let counts = format!("{successful} of {total} targets.");
+        if self.dry_run {
+            return self.preview(&format!("Would remove {counts}"));
+        }
+        self.notice(&format!("Removed {counts}"));
+        Ok(())
+    }
+
+    pub fn progress(&self, message: &str) {
+        if self.verbose {
+            self.notice(message);
         }
     }
 
     pub fn notice(&self, message: &str) {
         if !self.quiet {
-            let _ = writeln!(io::stderr().lock(), "{message}");
+            write_diagnostic(format_args!("{message}"));
         }
     }
 
-    pub fn warn(&self, message: &str) {
+    pub fn warn(&self, message: &str) -> Result<()> {
         if !self.quiet {
-            diagnostic("33", message);
+            write_stderr(format_args!("{}\n", diagnostic("33", message)))
+                .context("Could not display warning")?;
         }
+        Ok(())
     }
 
     pub fn error(&self, message: &str) {
-        diagnostic("31", message);
+        write_diagnostic(format_args!("{}", diagnostic("31", message)));
+    }
+}
+
+fn selection_error(error: dialoguer::Error, restored: io::Result<()>) -> anyhow::Error {
+    let cause = anyhow::Error::new(error);
+    match restored {
+        Ok(()) => cause.context("Could not select worktrees"),
+        Err(cleanup) => cause.context(format!(
+            "Could not select worktrees (could not restore cursor: {cleanup})"
+        )),
     }
 }
 
 fn write_prompt(message: fmt::Arguments<'_>) -> Result<()> {
+    write_stderr(message).context("Could not display prompt")
+}
+
+fn write_stderr(message: fmt::Arguments<'_>) -> io::Result<()> {
+    let stderr = io::stderr().lock();
     #[cfg(unix)]
     let mut output = {
         use std::os::fd::AsFd;
         // Stderr silently accepts EBADF, including writes to a read-only terminal.
-        std::fs::File::from(io::stderr().as_fd().try_clone_to_owned()?)
+        static OUTPUT: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+        match OUTPUT.get() {
+            Some(file) => file,
+            None => {
+                let file = std::fs::File::from(stderr.as_fd().try_clone_to_owned()?);
+                OUTPUT.get_or_init(|| file)
+            }
+        }
     };
     #[cfg(windows)]
-    let mut output = io::stderr().lock();
-    output
-        .write_fmt(message)
-        .and_then(|()| output.flush())
-        .context("Could not display prompt")
+    let mut output = stderr;
+    output.write_fmt(message)?;
+    output.flush()
 }
 
 fn sort_key(tree: &Worktree) -> &OsStr {
@@ -277,7 +342,7 @@ fn relative_label(path: &Path, cwd: &Path, same: &str) -> String {
     }
 }
 
-fn diagnostic(color: &str, message: &str) {
+fn diagnostic(color: &str, message: &str) -> String {
     let colored = match env::var_os("FORCE_COLOR").as_deref() {
         Some(force) => force != "0",
         None => {
@@ -287,8 +352,25 @@ fn diagnostic(color: &str, message: &str) {
         }
     };
     if colored {
-        let _ = writeln!(io::stderr().lock(), "\x1b[{color}m{message}\x1b[39m");
+        format!("\x1b[{color}m{message}\x1b[39m")
     } else {
-        let _ = writeln!(io::stderr().lock(), "{message}");
+        message.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_failure_does_not_replace_the_selection_failure() {
+        let error = selection_error(
+            dialoguer::Error::IO(io::Error::other("selection failed")),
+            Err(io::Error::other("cursor failed")),
+        );
+        let message = format!("{error:#}");
+        assert!(message.contains("Could not select worktrees"), "{message}");
+        assert!(message.contains("selection failed"), "{message}");
+        assert!(message.contains("cursor failed"), "{message}");
     }
 }

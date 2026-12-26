@@ -43,32 +43,32 @@ worktree-remove --version
 
 ## Usage
 
-Run `worktree-remove --help` for the available options. From any worktree of your project, pass a target or use `--interactive` to choose from a list. Only the selected worktrees are unregistered.
+Run `worktree-remove --help` for the available options. From any worktree of your project, pass a target or use `--interactive` to choose from a list. A batch cannot include both a directory and one of its descendants.
 
-Use `--dry-run` to preview a removal. Use `--quiet` to show only errors and prompts. It hides warnings too, so `--yes --quiet` removes a worktree with uncommitted changes without mentioning them.
+Use `--dry-run` to preview a removal. Use `--quiet` to show only errors and prompts. It hides previews and warnings, so `--yes --quiet` removes a worktree with uncommitted changes without mentioning them.
 
-Before removing a worktree, the command asks for confirmation. Uncommitted changes or a failed Git status check trigger an extra question. `--yes` approves removal even then; `--force` skips the extra question but still requires final confirmation.
+Before removing a worktree, the command asks for confirmation. For a worktree registered with this repository, uncommitted changes or a failed Git status check trigger an extra question. `--yes` approves removal even then; `--force` skips the extra question but still requires final confirmation.
 
-If a registered worktree cannot be moved to trash, `--force` authorizes Git to delete it permanently. `--yes` alone also authorizes permanent deletion for a single registered worktree, but not for a batch.
+If a registered worktree cannot be moved to trash, `--force` authorizes Git to delete it permanently. `--yes` alone authorizes permanent deletion only when the sole target is a registered worktree. Multiple names for the same worktree count once.
 
 If you remove the worktree your shell is in, change to a surviving directory afterward: the command cannot change its parent shell's working directory.
 
 ### Interactive Mode (Recommended)
 
-Use the `-i` flag to open an interactive multi-select list of worktrees:
+With a terminal on stdin and stderr and `CI` unset, use `-i` to choose worktrees from a list. The picker ignores any targets you pass on the command line:
 
 ```bash
 # inside any worktree for the repository
 worktree-remove -i
 ```
 
-This allows you to select one or more worktrees to remove from a list. All selected worktrees are checked for uncommitted changes upfront, confirmed in a single batch, and removed in parallel. A batch cannot include both a directory and one of its descendants.
+The command checks existing selected worktrees for uncommitted changes before asking you to confirm the batch. It removes the selected worktrees in parallel.
 
 ### Manual Mode
 
-Select a registered worktree by branch, path, or directory name. For a detached HEAD, use the path or directory name. From the root of the linked worktree you want to remove, you can pass `.`.
+Select a registered worktree by branch, path, or directory name. Prefix a relative path with `./` to avoid matching a branch first. For a detached HEAD, use the path or directory name. From the root of the linked worktree you want to remove, you can pass `.`.
 
-Unregistered directories are looked up by name beside the main worktree, regardless of where you run the command. For example, if the main worktree is `project`, an orphaned sibling named `project-topic` can be selected as `project-topic` or `topic`. Its `.git` file must point into this repository. An explicit path can select an unregistered directory even if it has no connection to this repository. Check the target with `--dry-run` before moving it to trash.
+Unregistered directories are looked up by name beside the main worktree, regardless of where you run the command. For example, if the main worktree is `project`, an orphaned sibling named `project-topic` can be selected as `project-topic` or `topic`. Its `.git` file must point into this repository. A name starting with a dot counts as an explicit path. An explicit path can select an unregistered directory even if it has no connection to this repository. Check the target with `--dry-run`. The command does not check unregistered directories for local changes. Inspect them yourself before approving removal.
 
 For safety, unregistered directories inside the main worktree are refused. Locked worktrees are refused too, even with `--force`; run `git worktree unlock <path>` first.
 
@@ -78,10 +78,10 @@ If the repository uses a separate Git directory and Git cannot identify the main
 worktree-remove <target...>
 ```
 
-Detached HEAD example:
+To remove a checkout with a detached HEAD, preview the path first. Check that the target is registered. Then run the command without `--dry-run` and look for `detached HEAD` in the confirmation before approving removal:
 
 ```bash
-worktree-remove ../my-app-test-29
+worktree-remove --dry-run ../my-app-test-29
 ```
 
 Sibling directory name example:
@@ -114,12 +114,12 @@ worktree-remove --interactive
 
 ```bash
 # from a linked worktree's root, remove that worktree
-worktree-remove . --yes
+worktree-remove .
 ```
 
 ## Automation Notes
 
-In CI or non-interactive shells, pass `--yes` or `--dry-run`. Use `--no-interactive` to prevent any prompts.
+In CI or non-interactive shells, supply targets without `--interactive`. Use `--dry-run` to preview on stderr or `--yes` to approve removal. Use `--no-interactive` to prevent any prompts.
 
 ## Agent Rule
 
@@ -128,12 +128,10 @@ Add to your `CLAUDE.md` or `AGENTS.md`:
 ```markdown
 # Rule: `worktree-remove` Usage
 
-Use the installed `worktree-remove` command when you need to safely remove Git worktrees.
-Preview removals with `--dry-run`. `--yes` removes worktrees even when
-they contain uncommitted changes, without asking for confirmation.
-The command moves directories to the system trash. If that move fails for a registered
-worktree, `--force` (or `--yes` for a single worktree) lets Git delete
-it permanently; without them, removal asks first or fails.
+Preview all intended targets together with `worktree-remove --dry-run <target>...`. Read stderr and omit `--quiet`.
+Check the paths. An explicit path can select an unrelated directory. Check for local changes yourself in targets labeled `unregistered directory` or `orphaned directory`.
+
+`--yes` approves removal even with uncommitted changes. If trash fails for a registered worktree, `--force` lets Git delete it permanently. `--yes` alone also permits permanent deletion when that worktree is the sole target after resolving aliases.
 ```
 
 ## After a stable release
