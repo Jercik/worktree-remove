@@ -123,7 +123,7 @@ fn input_path(input: &OsStr, cwd: &Path) -> Result<PathBuf> {
     } else {
         git::normalize_git_path(Path::new(input))
     };
-    Ok(normalized(&cwd.join(path)))
+    Ok(cwd.join(path))
 }
 
 fn by_path<'a>(repo: &'a Repo, path: &Path) -> Option<&'a Worktree> {
@@ -155,8 +155,43 @@ pub(crate) fn containing_worktree<'a>(repo: &'a Repo, path: &Path) -> Option<&'a
         .max_by_key(|tree| tree.path.components().count())
 }
 
+fn resolve_parent(path: &Path) -> Result<PathBuf> {
+    let Some(name) = path.file_name() else {
+        return Ok(dunce::canonicalize(path)?);
+    };
+    let mut parent = path.parent().context("Target has no parent")?;
+    let mut tail = PathBuf::from(name);
+    loop {
+        match dunce::canonicalize(parent) {
+            Ok(physical) => return Ok(physical.join(tail)),
+            Err(error) if error.kind() == ErrorKind::NotFound && parent.file_name().is_some() => {
+                let ancestor = parent.parent().context("Missing ancestor has no parent")?;
+                tail = parent.strip_prefix(ancestor)?.join(tail);
+                parent = ancestor;
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Cannot resolve '{}'", parent.display()));
+            }
+        }
+    }
+}
+
 fn select_path(repo: &Repo, cwd: &Path, input: &OsStr) -> Result<PathBuf> {
-    let direct = input_path(input, cwd)?;
+    let raw: PathBuf = input_path(input, cwd)?.components().collect();
+    let raw = match raw
+        .ancestors()
+        .find(|ancestor| ancestor.components().next_back() == Some(Component::ParentDir))
+    {
+        Some(prefix) => dunce::canonicalize(prefix)
+            .with_context(|| format!("Cannot resolve '{}'", prefix.display()))?
+            .join(raw.strip_prefix(prefix)?),
+        None => raw,
+    };
+    if let Some(tree) = by_path(repo, &raw) {
+        return Ok(tree.path.clone());
+    }
+    let direct = entry_path(&raw)?;
     if let Some(tree) = by_path(repo, &direct) {
         return Ok(tree.path.clone());
     }
@@ -169,7 +204,7 @@ fn select_path(repo: &Repo, cwd: &Path, input: &OsStr) -> Result<PathBuf> {
     if !directory_exists(&direct)? {
         bail!("No worktree or directory found at '{}'.", direct.display());
     }
-    entry_path(&direct)
+    Ok(direct)
 }
 
 fn select_name(repo: &Repo, cwd: &Path, input: &OsStr) -> Result<PathBuf> {
@@ -264,11 +299,11 @@ fn directory_exists(path: &Path) -> Result<bool> {
 
 // Git records physical paths, but trashing a symlink must move the link itself.
 fn physical_entry_path(path: &Path) -> Result<PathBuf> {
-    if fs::symlink_metadata(path)?.is_symlink() {
-        let parent = path.parent().context("Symlink has no parent directory")?;
-        Ok(dunce::canonicalize(parent)?.join(path.file_name().context("Symlink has no name")?))
-    } else {
-        Ok(dunce::canonicalize(path)?)
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => resolve_parent(path),
+        Ok(_) => Ok(dunce::canonicalize(path)?),
+        Err(error) if error.kind() == ErrorKind::NotFound => resolve_parent(path),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -541,6 +576,7 @@ mod tests {
     fn repo(root: &Path) -> Repo {
         let common = root.join("metadata/git");
         fs::create_dir_all(&common).unwrap();
+        fs::create_dir_all(root.join("app")).unwrap();
         Repo::fixture(root.join("app"), &common).unwrap()
     }
 
@@ -684,6 +720,26 @@ mod tests {
             .to_string();
         assert!(reason.contains("Refusing to remove locked worktree"));
         assert!(reason.contains("(reason: new lock)"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_registered_path_redirected_to_an_unrelated_directory() -> Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let mut repo = repo(&root);
+        let path = root.join("pool/topic");
+        repo.worktrees.push(worktree(path.clone(), Some("feature")));
+        fs::create_dir_all(root.join("other/topic"))?;
+        std::os::unix::fs::symlink(root.join("other"), root.join("pool"))?;
+
+        for input in [path.into_os_string(), "../pool/topic".into()] {
+            let error = resolve(&repo, &repo.main, &[input])
+                .err()
+                .context("redirected registration was accepted")?;
+            assert!(error.to_string().contains("now resolves to"), "{error:#}");
+        }
+        Ok(())
     }
 
     #[test]

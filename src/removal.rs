@@ -54,7 +54,8 @@ fn describe(target: &Target) -> String {
 
 #[derive(Clone, Copy)]
 enum TrashFallback {
-    Refuse,
+    Manual,
+    RetryAlone,
     Confirm,
     Force,
 }
@@ -62,13 +63,21 @@ enum TrashFallback {
 impl TrashFallback {
     fn for_selection(cli: &Cli, targets: &[Target]) -> Self {
         if !targets.iter().any(|target| target.registered) {
-            Self::Refuse
+            Self::Manual
         } else if cli.force {
             Self::Force
         } else if targets.len() == 1 {
             Self::Confirm
         } else {
-            Self::Refuse
+            Self::RetryAlone
+        }
+    }
+
+    fn for_target(self, target: &Target) -> Self {
+        if target.registered {
+            self
+        } else {
+            Self::Manual
         }
     }
 
@@ -78,7 +87,7 @@ impl TrashFallback {
             Self::Force => {
                 " With --force, Git may permanently delete registered worktrees if trash fails."
             }
-            Self::Refuse => "",
+            Self::Manual | Self::RetryAlone => "",
         };
         format!(
             "Preview with --dry-run and omit --quiet. Check stderr.{warning} Use --yes to approve without prompts."
@@ -146,13 +155,13 @@ pub(crate) fn run(cli: &Cli, repo: &Repo, cwd: &Path, targets: &[Target]) -> Res
         format!("Remove {} targets?\n{}", targets.len(), lines.join("\n"))
     };
     match cli.confirm(&question, &format!("Confirmation required. {retry}"))? {
-        Confirmation::PromptedYes => crate::target::verify_registrations(repo, cwd, targets)?,
-        Confirmation::AssumedYes => {}
+        Confirmation::PromptedYes | Confirmation::AssumedYes => {}
         Confirmation::Declined => {
             cli.notice("Removal cancelled.");
             return Ok(());
         }
     }
+    crate::target::verify_registrations(repo, cwd, targets)?;
     if switch.is_some() {
         if cli.dry_run {
             cli.preview(&format!(
@@ -256,11 +265,13 @@ fn remove(
         match move_to_trash(&target.path) {
             Ok(()) => info("Directory moved to trash."),
             Err(error) => {
-                if !target.registered {
-                    bail!("Could not move directory to trash: {error:#}. Remove manually.");
-                }
-                match fallback {
-                    TrashFallback::Refuse => bail!(
+                match fallback.for_target(target) {
+                    TrashFallback::Manual => {
+                        bail!(
+                            "Could not move '{path}' to trash: {error:#}. If this is a symlink, remove only the link. Otherwise remove the directory manually."
+                        )
+                    }
+                    TrashFallback::RetryAlone => bail!(
                         "Could not move directory '{path}' to trash: {error:#}. Preview only this explicit path with --dry-run and omit --quiet. When retrying this target alone, omit both --yes and --force unless you accept permanent deletion by Git."
                     ),
                     TrashFallback::Confirm => {
@@ -275,6 +286,11 @@ fn remove(
                     }
                     TrashFallback::Force => {}
                 }
+                crate::target::verify_registrations(
+                    repo,
+                    &repo.main,
+                    std::slice::from_ref(target),
+                )?;
                 delete_with_git = target.verify_entry()?;
                 if delete_with_git {
                     cli.warn(&format!("{prefix}Could not move directory to trash: {error:#}. Git may permanently delete it."))?;

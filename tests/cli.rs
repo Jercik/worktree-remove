@@ -537,6 +537,62 @@ fn follows_a_symlinked_parent_but_never_follows_the_final_symlink() {
 
     let main_alias = repo.run(&["--dry-run", "../alias/app"]);
     assert!(diagnostics(&main_alias, 1).contains("main worktree"));
+
+    fs::remove_dir_all(&target).unwrap();
+    let missing = repo.run(&["--dry-run", "../alias/topic"]);
+    let stderr = diagnostics(&missing, 0);
+    assert!(stderr.contains("Would unregister"), "{stderr}");
+    assert!(!stderr.contains("Would move"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn parent_steps_use_the_directory_reached_through_a_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let repo = Repository::new();
+    repo.linked("unrelated", "topic");
+    fs::create_dir_all(repo.path("elsewhere/nested")).unwrap();
+    fs::create_dir(repo.path("elsewhere/topic")).unwrap();
+    symlink(repo.path("elsewhere/nested"), repo.path("alias")).unwrap();
+
+    let preview = repo.run(&["--dry-run", "../alias/../topic"]);
+    let stderr = diagnostics(&preview, 0);
+    assert!(stderr.contains("elsewhere/topic"), "{stderr}");
+    assert!(!stderr.contains("Would unregister"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn assumed_consent_does_not_override_a_lock_added_during_selection() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repository::new();
+    let target = repo.linked("topic", "topic");
+    let launcher = repo.path("fixture-git");
+    fs::write(
+        &launcher,
+        r#"#!/bin/sh
+for arg in "$@"; do
+    if [ "$arg" = status ]; then
+        git worktree lock --reason "held after selection" "$HOME/topic" || exit 1
+        break
+    fi
+done
+exec git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    let result = repo
+        .cli()
+        .env("WORKTREE_REMOVE_GIT_PATH", launcher)
+        .args(["--yes", "topic"])
+        .output()
+        .unwrap();
+    assert!(target.join(".git").is_file());
+    assert!(repo.worktrees().contains("locked held after selection"));
+    assert!(diagnostics(&result, 1).contains("held after selection"));
 }
 
 #[cfg(unix)]
@@ -801,6 +857,44 @@ mod freedesktop_trash {
             fs::read_to_string(repo.path("orphan/draft")).unwrap(),
             "recover this"
         );
+    }
+
+    #[test]
+    fn fallback_rechecks_the_branch_after_the_initial_approval() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = Repository::new();
+        let target = repo.linked("topic", "topic");
+        block_trash(&repo);
+        let launcher = repo.path("fixture-git");
+        fs::write(
+            &launcher,
+            r#"#!/bin/sh
+set -eu
+case " $* " in
+    *" status "*) touch "$HOME/selected" ;;
+    *" worktree list "*)
+        if [ -f "$HOME/selected" ]; then
+            git "$@"
+            mv "$HOME/selected" "$HOME/switched"
+            git -C "$HOME/topic" checkout -q -b replacement
+            exit 0
+        fi ;;
+esac
+exec git "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        let result = repo
+            .cli()
+            .env("WORKTREE_REMOVE_GIT_PATH", launcher)
+            .args(["--yes", "topic"])
+            .output()
+            .unwrap();
+        let stderr = diagnostics(&result, 1);
+        assert!(stderr.contains("changed since selection"), "{stderr}");
+        assert!(target.join(".git").is_file());
+        assert!(repo.worktrees().contains("branch refs/heads/replacement\n"));
     }
 
     #[test]
