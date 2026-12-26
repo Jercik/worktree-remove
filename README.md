@@ -84,10 +84,10 @@ To remove a checkout with a detached HEAD, preview the path first. Check that th
 worktree-remove --dry-run ../my-app-test-29
 ```
 
-Sibling directory name example:
+To select a sibling by name, preview that name first. A matching branch takes precedence. Omit `--dry-run` only after checking the path:
 
 ```bash
-worktree-remove my-app-test-29
+worktree-remove --dry-run my-app-test-29
 ```
 
 ## Examples

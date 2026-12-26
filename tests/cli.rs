@@ -1,9 +1,33 @@
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use tempfile::TempDir;
+
+fn isolated_command(root: &Path, executable: &str) -> Command {
+    let mut command = Command::new(executable);
+    for (key, _) in env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(key);
+        }
+    }
+    command
+        .current_dir(root)
+        .env_remove("CI")
+        .env_remove("WORKTREE_REMOVE_GIT_PATH")
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("gitconfig"))
+        .env("GIT_AUTHOR_NAME", "Example")
+        .env("GIT_AUTHOR_EMAIL", "example@example.org")
+        .env("GIT_COMMITTER_NAME", "Example")
+        .env("GIT_COMMITTER_EMAIL", "example@example.org")
+        .env("LC_ALL", "C");
+    command
+}
 
 struct Repository {
     root: TempDir,
@@ -26,26 +50,8 @@ impl Repository {
     }
 
     fn command(&self, executable: &str) -> Command {
-        let mut command = Command::new(executable);
-        for (key, _) in env::vars_os() {
-            if key.to_string_lossy().starts_with("GIT_") {
-                command.env_remove(key);
-            }
-        }
-        command
-            .current_dir(&self.main)
-            .env_remove("CI")
-            .env_remove("WORKTREE_REMOVE_GIT_PATH")
-            .env("HOME", self.root.path())
-            .env("XDG_CONFIG_HOME", self.path("config"))
-            .env("XDG_DATA_HOME", self.path("data"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", self.path("gitconfig"))
-            .env("GIT_AUTHOR_NAME", "Example")
-            .env("GIT_AUTHOR_EMAIL", "example@example.org")
-            .env("GIT_COMMITTER_NAME", "Example")
-            .env("GIT_COMMITTER_EMAIL", "example@example.org")
-            .env("LC_ALL", "C");
+        let mut command = isolated_command(self.root.path(), executable);
+        command.current_dir(&self.main);
         command
     }
 
@@ -111,10 +117,11 @@ fn help_and_version_do_not_need_a_repository_or_git() {
 
 #[test]
 fn a_missing_git_path_reports_the_lookup_error() {
-    let repo = Repository::new();
-    let result = repo
-        .cli()
-        .env("WORKTREE_REMOVE_GIT_PATH", repo.path("no-git"))
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("no-git");
+    let cause = which::which(&missing).unwrap_err();
+    let result = isolated_command(root.path(), env!("CARGO_BIN_EXE_worktree-remove"))
+        .env("WORKTREE_REMOVE_GIT_PATH", &missing)
         .args(["--yes", "topic"])
         .output()
         .unwrap();
@@ -123,16 +130,24 @@ fn a_missing_git_path_reports_the_lookup_error() {
         stderr.contains("Check WORKTREE_REMOVE_GIT_PATH"),
         "{stderr}"
     );
-    assert!(stderr.contains("cannot find binary path"), "{stderr}");
+    assert!(
+        stderr.contains(&missing.display().to_string()) && stderr.contains(&cause.to_string()),
+        "{stderr}"
+    );
 }
 
 #[cfg(unix)]
 #[test]
 fn version_exits_with_the_closed_pipe_status_when_its_reader_is_gone() {
+    assert_closed_pipe("--version");
+}
+
+#[cfg(unix)]
+fn assert_closed_pipe(flag: &str) {
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
     let result = Command::new(env!("CARGO_BIN_EXE_worktree-remove"))
-        .arg("--version")
+        .arg(flag)
         .stdout(writer)
         .output()
         .unwrap();
@@ -141,11 +156,12 @@ fn version_exits_with_the_closed_pipe_status_when_its_reader_is_gone() {
 
 #[test]
 fn missing_target_and_redirected_interactive_selection_are_not_authorization() {
-    let repo = Repository::new();
-    let missing = repo.run(&["--yes"]);
+    let root = tempfile::tempdir().unwrap();
+    let cli = || isolated_command(root.path(), env!("CARGO_BIN_EXE_worktree-remove"));
+    let missing = cli().arg("--yes").output().unwrap();
     assert!(diagnostics(&missing, 1).to_lowercase().contains("target"));
 
-    let disabled = repo.run(&["--interactive", "--yes"]);
+    let disabled = cli().args(["--interactive", "--yes"]).output().unwrap();
     let stderr = diagnostics(&disabled, 1);
     assert!(stderr.contains("terminal on stdin and stderr"), "{stderr}");
 }
@@ -383,8 +399,9 @@ fn a_named_orphan_must_belong_to_this_repository_but_explicit_paths_need_not() {
     let by_name = repo.run(&["--dry-run", "other"]);
     assert!(diagnostics(&by_name, 1).contains("not a worktree"));
     let by_path = repo.run(&["--dry-run", "topic", "../other"]);
-    assert!(diagnostics(&by_path, 0).contains("Would remove 2 of 2 targets."));
-    assert!(diagnostics(&by_path, 0).contains("unregistered directory 'other'"));
+    let stderr = diagnostics(&by_path, 0);
+    assert!(stderr.contains("Would remove 2 of 2 targets."));
+    assert!(stderr.contains("unregistered directory 'other'"));
 }
 
 #[test]
@@ -428,11 +445,10 @@ fn ambiguous_unregistered_directories_require_a_path_not_the_picker() {
 #[cfg(unix)]
 #[test]
 fn deleted_working_directory_names_the_directory_problem() {
-    let repo = Repository::new();
-    let directory = repo.path("gone");
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("gone");
     fs::create_dir(&directory).unwrap();
-    let output = repo
-        .command("sh")
+    let output = isolated_command(root.path(), "sh")
         .current_dir(&directory)
         .args([
             "-c",
@@ -527,16 +543,15 @@ fn follows_a_symlinked_parent_but_never_follows_the_final_symlink() {
 #[test]
 fn a_failed_git_probe_reports_the_launchers_diagnostic() {
     use std::os::unix::fs::PermissionsExt;
-    let repo = Repository::new();
-    let launcher = repo.path("fixture-git");
+    let root = tempfile::tempdir().unwrap();
+    let launcher = root.path().join("fixture-git");
     fs::write(
         &launcher,
         "#!/bin/sh\n[ \"$1\" = --version ] || exit 77\necho missing-runtime >&2\nexit 1\n",
     )
     .unwrap();
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
-    let result = repo
-        .cli()
+    let result = isolated_command(root.path(), env!("CARGO_BIN_EXE_worktree-remove"))
         .env("WORKTREE_REMOVE_GIT_PATH", launcher)
         .args(["--yes", "topic"])
         .output()
@@ -804,38 +819,68 @@ mod freedesktop_trash {
 }
 
 #[cfg(unix)]
+struct Terminal {
+    slave: fs::File,
+    master: fs::File,
+}
+
+#[cfg(unix)]
+impl Terminal {
+    fn new() -> Self {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        Self {
+            slave: pty.slave.into(),
+            master: pty.master.into(),
+        }
+    }
+
+    fn send(&mut self, input: &[u8]) {
+        use std::io::Write;
+        self.master.write_all(input).unwrap();
+    }
+
+    fn cli(&self, repo: &Repository) -> Command {
+        let mut cli = repo.cli();
+        cli.stdin(self.slave.try_clone().unwrap())
+            .stderr(self.slave.try_clone().unwrap());
+        cli
+    }
+
+    fn read_only(&self) -> fs::File {
+        fs::File::open(nix::unistd::ttyname(&self.slave).unwrap()).unwrap()
+    }
+
+    fn transcript(&mut self) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        // Keep the slave open while draining: Darwin discards unread bytes on close.
+        self.slave.write_all(b"\x1e").unwrap();
+        let mut transcript = Vec::new();
+        BufReader::new(&self.master)
+            .read_until(0x1e, &mut transcript)
+            .unwrap();
+        String::from_utf8(transcript).unwrap()
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn dirty_targets_share_one_warning_and_declining_final_confirmation_keeps_both() {
-    use nix::pty::openpty;
-    use std::fs::File;
-    use std::io::{BufRead, BufReader, Write};
-
     let repo = Repository::new();
     let first = repo.linked("first", "first");
     let second = repo.linked("second", "second");
     fs::write(first.join("draft"), "first draft").unwrap();
     fs::write(second.join("draft"), "second draft").unwrap();
 
-    let pty = openpty(None, None).unwrap();
-    let mut slave = File::from(pty.slave);
-    let mut terminal = File::from(pty.master);
-    terminal.write_all(b"YES\nn\n\x04").unwrap();
-    let result = repo
-        .cli()
+    let mut terminal = Terminal::new();
+    terminal.send(b"YES\nn\n\x04");
+    let result = terminal
+        .cli(&repo)
         .args(["first", "second"])
-        .stdin(slave.try_clone().unwrap())
-        .stderr(slave.try_clone().unwrap())
         .output()
         .unwrap();
     assert!(result.status.success(), "{result:?}");
     assert!(result.stdout.is_empty(), "{result:?}");
-    // Keep the slave open while draining: Darwin discards unread bytes on close.
-    slave.write_all(b"\x1e").unwrap();
-    let mut transcript = Vec::new();
-    BufReader::new(terminal)
-        .read_until(0x1e, &mut transcript)
-        .unwrap();
-    let transcript = String::from_utf8(transcript).unwrap();
+    let transcript = terminal.transcript();
     assert!(
         transcript.contains("2 worktrees have uncommitted changes: ../first, ../second"),
         "{transcript}"
@@ -912,29 +957,15 @@ fn a_closed_diagnostic_pipe_does_not_prevent_unregistering() {
 #[cfg(unix)]
 #[test]
 fn an_empty_picker_must_be_able_to_explain_why() {
-    use nix::pty::openpty;
-    use nix::unistd::ttyname;
-    use std::fs::File;
-
     let repo = Repository::new();
-    let pty = openpty(None, None).unwrap();
-    use std::io::{BufRead, BufReader, Write};
-    let mut writable = File::from(pty.slave);
-    let mut terminal = File::from(pty.master);
-    let success = repo
-        .cli()
+    let mut terminal = Terminal::new();
+    let success = terminal
+        .cli(&repo)
         .args(["--interactive", "topic"])
-        .stdin(writable.try_clone().unwrap())
-        .stderr(writable.try_clone().unwrap())
         .output()
         .unwrap();
     assert!(success.status.success(), "{success:?}");
-    writable.write_all(b"\x1e").unwrap();
-    let mut transcript = Vec::new();
-    BufReader::new(&mut terminal)
-        .read_until(0x1e, &mut transcript)
-        .unwrap();
-    let transcript = String::from_utf8(transcript).unwrap();
+    let transcript = terminal.transcript();
     assert!(
         transcript.contains("Ignoring target 'topic'"),
         "{transcript}"
@@ -943,12 +974,10 @@ fn an_empty_picker_must_be_able_to_explain_why() {
         transcript.contains("No removable worktrees found"),
         "{transcript}"
     );
-    let read_only = File::open(ttyname(&writable).unwrap()).unwrap();
-    let result = repo
-        .cli()
+    let result = terminal
+        .cli(&repo)
         .arg("--interactive")
-        .stdin(writable)
-        .stderr(read_only)
+        .stderr(terminal.read_only())
         .status()
         .unwrap();
     assert_eq!(result.code(), Some(1));
@@ -957,23 +986,14 @@ fn an_empty_picker_must_be_able_to_explain_why() {
 #[cfg(unix)]
 #[test]
 fn an_answer_cannot_authorize_an_invisible_confirmation() {
-    use nix::pty::openpty;
-    use nix::unistd::ttyname;
-    use std::fs::File;
-    use std::io::Write;
-
     let repo = Repository::new();
     let linked = repo.linked("topic", "topic");
-    let pty = openpty(None, None).unwrap();
-    let read_only = File::open(ttyname(&pty.slave).unwrap()).unwrap();
-    let mut terminal = File::from(pty.master);
-    terminal.write_all(b"yes\n\x04").unwrap();
-
-    let result = repo
-        .cli()
+    let mut terminal = Terminal::new();
+    terminal.send(b"yes\n\x04");
+    let result = terminal
+        .cli(&repo)
         .arg("topic")
-        .stdin(File::from(pty.slave))
-        .stderr(read_only)
+        .stderr(terminal.read_only())
         .status()
         .unwrap();
 
@@ -997,14 +1017,7 @@ fn version_reports_an_unwritable_stdout() {
 #[cfg(unix)]
 #[test]
 fn help_exits_with_the_closed_pipe_status_when_its_reader_is_gone() {
-    let (reader, writer) = std::io::pipe().unwrap();
-    drop(reader);
-    let output = Command::new(env!("CARGO_BIN_EXE_worktree-remove"))
-        .arg("--help")
-        .stdout(writer)
-        .output()
-        .unwrap();
-    assert_eq!(diagnostics(&output, 141), "");
+    assert_closed_pipe("--help");
 }
 
 #[cfg(unix)]
