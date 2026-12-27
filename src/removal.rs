@@ -6,10 +6,10 @@ use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 
 use crate::git::{Changes, Repo};
-use crate::target::{Registration, Target, within};
+use crate::target::{Target, TargetKind, within};
 use crate::ui::{Cli, Confirmation};
 
-fn warnings<'a>(targets: impl Iterator<Item = &'a Target>) -> Vec<String> {
+fn warnings(targets: &[Target]) -> Vec<String> {
     let mut dirty = Vec::new();
     let mut warnings = Vec::new();
     for target in targets {
@@ -61,60 +61,48 @@ enum GitFallback {
     Confirm,
 }
 
-#[derive(Clone, Copy)]
-enum Action {
-    Directory,
-    Link,
-    Registered(GitFallback),
-}
-
-struct Removal<'a> {
-    cli: &'a Cli,
-    target: &'a Target,
-    batch: bool,
-    action: Action,
-}
-
-impl Removal<'_> {
-    fn unregisters(&self) -> bool {
-        matches!(self.action, Action::Registered(_))
-    }
+enum Recovery {
+    Cancelled,
+    UnregisterOnly,
+    DeleteWithGit,
 }
 
 struct RemovalPlan<'a> {
-    jobs: Vec<Removal<'a>>,
+    cli: &'a Cli,
+    targets: &'a [Target],
+    registered_fallback: GitFallback,
     approval_warning: String,
     retry: String,
 }
 
 impl<'a> RemovalPlan<'a> {
-    fn targets(&self) -> impl Iterator<Item = &'a Target> + '_ {
-        self.jobs.iter().map(|job| job.target)
-    }
-
     fn verify_git(&self, repo: &Repo) -> Result<()> {
-        if self.jobs.iter().any(Removal::unregisters) {
-            crate::target::verify_git_location(&repo.git, self.targets())?;
+        if self.targets.iter().any(Target::registered) {
+            crate::target::verify_git_location(&repo.git, self.targets)?;
         }
         Ok(())
     }
 
     fn question(&self) -> String {
-        let question = if let [job] = self.jobs.as_slice() {
-            format!("Remove {}?", describe(job.target))
+        let question = if let [target] = self.targets {
+            format!("Remove {}?", describe(target))
         } else {
             let lines: Vec<_> = self
-                .targets()
+                .targets
+                .iter()
                 .map(|target| format!("  {}", describe(target)))
                 .collect();
-            format!("Remove {} targets?\n{}", self.jobs.len(), lines.join("\n"))
+            format!(
+                "Remove {} targets?\n{}",
+                self.targets.len(),
+                lines.join("\n")
+            )
         };
         format!("{}{question}", self.approval_warning)
     }
 
     fn new(cli: &'a Cli, targets: &'a [Target]) -> Self {
         let batch = targets.len() > 1;
-        let mut jobs = Vec::with_capacity(targets.len());
         let mut labels = std::collections::BTreeSet::new();
         let registered_fallback = if cli.force {
             GitFallback::Force
@@ -125,23 +113,13 @@ impl<'a> RemovalPlan<'a> {
         };
         let mut fallback = None;
         for target in targets {
-            let action = match target.registration() {
-                Registration::Registered => {
-                    fallback = Some(registered_fallback);
-                    Action::Registered(registered_fallback)
-                }
-                Registration::Link => Action::Link,
-                Registration::Directory => {
+            match target.kind {
+                TargetKind::Registered => fallback = Some(registered_fallback),
+                TargetKind::Symlink => {}
+                TargetKind::Unregistered | TargetKind::Orphan => {
                     labels.insert(target.status());
-                    Action::Directory
                 }
-            };
-            jobs.push(Removal {
-                cli,
-                target,
-                batch,
-                action,
-            });
+            }
         }
         let mut approval_warning = String::new();
         if !labels.is_empty() {
@@ -167,7 +145,9 @@ impl<'a> RemovalPlan<'a> {
             "Preview all targets together with --dry-run and omit --quiet. Check stderr. {approval_warning}{retry_warning}Use --yes without --dry-run to approve removal without prompts."
         );
         Self {
-            jobs,
+            cli,
+            targets,
+            registered_fallback,
             approval_warning,
             retry,
         }
@@ -176,14 +156,13 @@ impl<'a> RemovalPlan<'a> {
 
 pub(crate) fn run(cli: &Cli, repo: &Repo, cwd: &Path, targets: &[Target]) -> Result<()> {
     let plan = RemovalPlan::new(cli, targets);
-    let jobs = &plan.jobs;
-    if jobs.is_empty() {
+    if targets.is_empty() {
         bail!("No valid targets to remove.");
     }
     plan.verify_git(repo)?;
 
     let retry = &plan.retry;
-    let warnings = warnings(plan.targets());
+    let warnings = warnings(targets);
     if !warnings.is_empty() {
         let confirmation = if cli.force {
             Confirmation::AssumedYes
@@ -208,7 +187,7 @@ pub(crate) fn run(cli: &Cli, repo: &Repo, cwd: &Path, targets: &[Target]) -> Res
         }
     }
 
-    let switch = plan.targets().find(|target| within(cwd, &target.path));
+    let switch = targets.iter().find(|target| within(cwd, &target.path));
     let main = repo.main.display();
     if let Some(target) = switch {
         let verb = if cli.dry_run { "would" } else { "will" };
@@ -223,7 +202,7 @@ pub(crate) fn run(cli: &Cli, repo: &Repo, cwd: &Path, targets: &[Target]) -> Res
             return Ok(());
         }
     }
-    crate::target::verify_registrations(repo, cwd, plan.targets())?;
+    crate::target::verify_registrations(repo, cwd, targets)?;
     plan.verify_git(repo)?;
     if switch.is_some() && !cli.dry_run {
         env::set_current_dir(&repo.main).with_context(|| {
@@ -233,17 +212,20 @@ pub(crate) fn run(cli: &Cli, repo: &Repo, cwd: &Path, targets: &[Target]) -> Res
             "Switched process working directory to '{main}' before removal."
         ));
     }
-    if let [job] = jobs.as_slice() {
-        return remove(repo, job);
+    if let [target] = targets {
+        return plan.remove(repo, target);
     }
     let workers = rayon::ThreadPoolBuilder::new()
-        .num_threads(4.min(jobs.len()))
+        .num_threads(4.min(targets.len()))
         .build()?;
-    let results: Vec<_> =
-        workers.install(|| jobs.par_iter().map(|job| remove(repo, job)).collect());
+    let results: Vec<_> = workers.install(|| {
+        targets
+            .par_iter()
+            .map(|target| plan.remove(repo, target))
+            .collect()
+    });
     let mut failures = Vec::new();
-    for (job, result) in jobs.iter().zip(results) {
-        let target = job.target;
+    for (target, result) in targets.iter().zip(results) {
         if let Err(error) = result {
             let path = target.path.display().to_string();
             let action = if cli.dry_run {
@@ -255,7 +237,7 @@ pub(crate) fn run(cli: &Cli, repo: &Repo, cwd: &Path, targets: &[Target]) -> Res
             failures.push(path);
         }
     }
-    cli.batch_summary(jobs.len() - failures.len(), jobs.len())?;
+    cli.batch_summary(targets.len() - failures.len(), targets.len())?;
     if !failures.is_empty() {
         bail!("Failed: {}", failures.join(", "));
     }
@@ -288,99 +270,124 @@ fn move_to_trash(path: &Path) -> Result<()> {
     Ok(trash::delete(path)?)
 }
 
-fn remove(repo: &Repo, job: &Removal<'_>) -> Result<()> {
-    let target = job.target;
-    let cli = job.cli;
-    let path = target.path.display();
-    let name = &target.name;
-    let prefix = if job.batch {
-        format!("[{path}] ")
-    } else {
-        String::new()
-    };
-    let info = |message: &str| cli.progress(&format!("{prefix}{message}"));
-    if cli.dry_run {
-        cli.preview(&format!(
-            "{prefix}Would remove {} '{name}'.",
-            target.status()
-        ))?;
-    } else {
-        info(&format!("Removing {} '{name}'...", target.status()));
-    }
-    let present = target.verify_entry()?.is_some();
-    if cli.dry_run {
-        if present {
-            cli.preview(&format!("{prefix}Would move '{path}' to trash."))?;
+impl RemovalPlan<'_> {
+    fn recover(
+        &self,
+        repo: &Repo,
+        target: &Target,
+        prefix: &str,
+        error: anyhow::Error,
+    ) -> Result<Recovery> {
+        let path = target.path.display();
+        let cli = self.cli;
+        let approval = match target.kind {
+            TargetKind::Unregistered | TargetKind::Orphan => bail!(
+                "Could not move '{path}' to trash: {error:#}. Check the directory for local changes before removing it manually."
+            ),
+            TargetKind::Symlink => bail!(
+                "Could not move '{path}' to trash: {error:#}. Remove only the link, not its destination."
+            ),
+            TargetKind::Registered => match self.registered_fallback {
+                GitFallback::RetryAlone => bail!(
+                    "Could not move directory '{path}' to trash: {error:#}. If your checkout was removed, switch to the main worktree at '{}' before retrying. Omit -i and --interactive for both commands. Preview only this explicit path with --dry-run and omit --quiet. Check the preview on stderr. For separate confirmation before permanent deletion by Git, run worktree-remove with only this explicit path and no options. {}",
+                    repo.main.display(),
+                    Cli::PROMPT_REQUIREMENTS
+                ),
+                GitFallback::Confirm => {
+                    let question = format!(
+                        "Could not move directory '{path}' to trash: {error:#}. Allow Git to unregister the worktree and permanently delete the directory if it still exists?"
+                    );
+                    cli.confirm(
+                        &question,
+                        "Trash move failed. Re-run with --yes to let Git permanently delete this worktree.",
+                    )?
+                }
+                GitFallback::Force => Confirmation::AssumedYes,
+            },
+        };
+        match approval {
+            Confirmation::Declined => {
+                cli.notice("Removal cancelled.");
+                return Ok(Recovery::Cancelled);
+            }
+            Confirmation::AssumedYes | Confirmation::PromptedYes => {}
         }
-        if job.unregisters() {
-            cli.preview(&format!("{prefix}Would unregister '{path}' from Git."))?;
+        crate::target::verify_registrations(repo, &repo.main, std::slice::from_ref(target))?;
+        crate::target::verify_git_location(&repo.git, std::slice::from_ref(target))?;
+
+        if !target.verify_entry()? {
+            return Ok(Recovery::UnregisterOnly);
         }
-        return Ok(());
+        cli.warn(&format!("{prefix}Could not move directory '{path}' to trash: {error:#}. Git may permanently delete it."))?;
+        Ok(Recovery::DeleteWithGit)
     }
 
-    let mut delete_with_git = false;
-    if present {
-        info("Moving to trash...");
-        match move_to_trash(&target.path) {
-            Ok(()) => info("Moved to trash."),
-            Err(error) => {
-                let approval = match job.action {
-                    Action::Directory => bail!(
-                        "Could not move '{path}' to trash: {error:#}. Check the directory for local changes before removing it manually."
-                    ),
-                    Action::Link => bail!(
-                        "Could not move '{path}' to trash: {error:#}. Remove only the link, not its destination."
-                    ),
-                    Action::Registered(GitFallback::RetryAlone) => bail!(
-                        "Could not move directory '{path}' to trash: {error:#}. If your checkout was removed, switch to the main worktree at '{}' before retrying. Omit -i and --interactive for both commands. Preview only this explicit path with --dry-run and omit --quiet. Check the preview on stderr. For separate confirmation before permanent deletion by Git, run worktree-remove with only this explicit path and no options. {}",
-                        repo.main.display(),
-                        Cli::PROMPT_REQUIREMENTS
-                    ),
-                    Action::Registered(GitFallback::Confirm) => {
-                        let question = format!(
-                            "Could not move directory '{path}' to trash: {error:#}. Allow Git to unregister the worktree and permanently delete the directory if it still exists?"
-                        );
-                        cli.confirm(&question,
-                            "Trash move failed. Re-run with --yes to let Git permanently delete this worktree.")?
-                    }
-                    Action::Registered(GitFallback::Force) => Confirmation::AssumedYes,
-                };
-                match approval {
-                    Confirmation::Declined => {
-                        cli.notice("Removal cancelled.");
-                        return Ok(());
-                    }
-                    Confirmation::AssumedYes | Confirmation::PromptedYes => {}
+    fn remove(&self, repo: &Repo, target: &Target) -> Result<()> {
+        let cli = self.cli;
+        let path = target.path.display();
+        let name = &target.name;
+        let prefix = if self.targets.len() > 1 {
+            format!("[{path}] ")
+        } else {
+            String::new()
+        };
+        let info = |message: &str| cli.progress(&format!("{prefix}{message}"));
+        if cli.dry_run {
+            cli.preview(&format!(
+                "{prefix}Would remove {} '{name}'.",
+                target.status()
+            ))?;
+        } else {
+            info(&format!("Removing {} '{name}'...", target.status()));
+        }
+        let present = target.verify_entry()?;
+        if cli.dry_run {
+            if present {
+                cli.preview(&format!("{prefix}Would move '{path}' to trash."))?;
+            }
+            if target.registered() {
+                cli.preview(&format!("{prefix}Would unregister '{path}' from Git."))?;
+            }
+            return Ok(());
+        }
+
+        let delete_with_git = if present {
+            info("Moving to trash...");
+            match move_to_trash(&target.path) {
+                Ok(()) => {
+                    info("Moved to trash.");
+                    false
                 }
-                crate::target::verify_registrations(
-                    repo,
-                    &repo.main,
-                    std::slice::from_ref(target),
-                )?;
-                crate::target::verify_git_location(&repo.git, std::iter::once(target))?;
-                delete_with_git = target.verify_entry()?.is_some();
-                if delete_with_git {
-                    cli.warn(&format!("{prefix}Could not move directory to trash: {error:#}. Git may permanently delete it."))?;
+                Err(error) => match self.recover(repo, target, &prefix, error)? {
+                    Recovery::Cancelled => return Ok(()),
+                    Recovery::UnregisterOnly => false,
+                    Recovery::DeleteWithGit => true,
+                },
+            }
+        } else {
+            false
+        };
+        if target.registered() {
+            if !delete_with_git {
+                match fs::symlink_metadata(&target.path) {
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Ok(_) => {
+                        bail!("'{path}' appeared before unregistering; refusing to delete it.")
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| format!("Could not inspect '{path}'"));
+                    }
                 }
             }
-        }
-    }
-    if job.unregisters() {
-        if !delete_with_git {
-            match fs::symlink_metadata(&target.path) {
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Ok(_) => bail!("'{path}' appeared before unregistering; refusing to delete it."),
-                Err(err) => return Err(err).with_context(|| format!("Could not inspect '{path}'")),
+            info("Unregistering from Git...");
+            repo.unregister(&target.path, delete_with_git)
+                .context("Could not fully unregister from Git")?;
+            info("Unregistered from Git.");
+            if delete_with_git {
+                info("Directory was removed by Git.");
             }
         }
-        info("Unregistering from Git...");
-        repo.unregister(&target.path, delete_with_git)
-            .context("Could not fully unregister from Git")?;
-        info("Unregistered from Git.");
-        if delete_with_git {
-            info("Directory was removed by Git.");
-        }
+        info("Done.");
+        Ok(())
     }
-    info("Done.");
-    Ok(())
 }

@@ -267,7 +267,10 @@ fn preview_deduplicates_a_branch_alias_and_path_and_keeps_untracked_changes() {
 
     let preview = repo.run(&["--dry-run", "origin/feature/topic", "../topic checkout"]);
     let stderr = diagnostics(&preview, 0);
-    assert!(stderr.contains("uncommitted changes"), "{stderr}");
+    assert!(
+        stderr.contains("1 worktree has uncommitted changes"),
+        "{stderr}"
+    );
     assert!(stderr.contains("topic checkout"), "{stderr}");
     assert_eq!(stderr.matches("Would unregister").count(), 1, "{stderr}");
     assert_eq!(
@@ -876,7 +879,7 @@ fn mixed_retry_advice_requires_inspecting_unregistered_directories() {
 
 #[cfg(unix)]
 #[test]
-fn follows_a_symlinked_parent_but_never_follows_the_final_symlink() {
+fn resolves_symlinked_parents_but_selects_the_final_link_itself() {
     use std::os::unix::fs::symlink;
 
     let repo = Repository::new();
@@ -1243,20 +1246,31 @@ mod freedesktop_trash {
         );
     }
 
-    #[test]
-    fn failed_trash_requires_manual_inspection_before_directory_removal() {
+    fn assert_failed_directory_removal(args: &[&str]) {
         let repo = Repository::new();
         let other = repo.path("other");
         fs::create_dir(&other).unwrap();
         fs::write(other.join("draft"), "keep").unwrap();
         block_trash(&repo);
-        let result = repo.run(&["--yes", "../other"]);
+        let result = repo.run(args);
         let error = diagnostics(&result, 1);
         assert!(
-            error.contains("Check the directory for local changes before removing it manually."),
+            error.contains("trash")
+                && error
+                    .contains("Check the directory for local changes before removing it manually."),
             "{error}"
         );
         assert_eq!(fs::read(other.join("draft")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn failed_trash_requires_manual_inspection_before_directory_removal() {
+        assert_failed_directory_removal(&["--yes", "../other"]);
+    }
+
+    #[test]
+    fn trash_failure_never_permanently_deletes_an_unregistered_directory() {
+        assert_failed_directory_removal(&["--yes", "--force", "../other"]);
     }
 
     #[test]
@@ -1333,22 +1347,6 @@ mod freedesktop_trash {
         let worktrees = repo.worktrees();
         assert!(!worktrees.contains("branch refs/heads/first\n"));
         assert!(!worktrees.contains("branch refs/heads/second\n"));
-    }
-
-    #[test]
-    fn trash_failure_never_permanently_deletes_an_unregistered_directory() {
-        let repo = Repository::new();
-        fs::create_dir(repo.path("orphan")).unwrap();
-        fs::write(repo.path("orphan/draft"), "recover this").unwrap();
-        block_trash(&repo);
-
-        let result = repo.run(&["--yes", "--force", "../orphan"]);
-        let stderr = diagnostics(&result, 1);
-        assert!(stderr.to_lowercase().contains("trash"), "{stderr}");
-        assert_eq!(
-            fs::read_to_string(repo.path("orphan/draft")).unwrap(),
-            "recover this"
-        );
     }
 
     #[test]
@@ -1454,6 +1452,18 @@ impl Terminal {
         cli
     }
 
+    fn decline_first_prompt(repo: &Repository, args: &[&str]) -> String {
+        let mut terminal = Self::new();
+        terminal.send(b"n\n\x04");
+        let result = terminal.cli(repo).args(args).output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let transcript = terminal.transcript();
+        let (warning, _) = transcript
+            .split_once("[y/N]")
+            .unwrap_or_else(|| panic!("{transcript}"));
+        warning.to_owned()
+    }
+
     fn read_only(&self) -> fs::File {
         fs::File::open(nix::unistd::ttyname(&self.slave).unwrap()).unwrap()
     }
@@ -1476,22 +1486,11 @@ fn confirmation_warns_about_manual_inspection_before_approval() {
     let repo = Repository::new();
     let target = repo.path("other");
     fs::create_dir(&target).unwrap();
-    let mut terminal = Terminal::new();
-    terminal.send(b"n\n\x04");
-    let result = terminal
-        .cli(&repo)
-        .args(["--quiet", "../other"])
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{result:?}");
-    let transcript = terminal.transcript();
-    let (warning, _) = transcript
-        .split_once("[y/N]")
-        .unwrap_or_else(|| panic!("{transcript}"));
+    let warning = Terminal::decline_first_prompt(&repo, &["--quiet", "../other"]);
     assert!(
         warning
             .contains("Check targets labeled 'unregistered directory' for local changes yourself"),
-        "{transcript}"
+        "{warning}"
     );
     assert!(target.is_dir());
 }
@@ -1501,22 +1500,11 @@ fn confirmation_warns_about_manual_inspection_before_approval() {
 fn force_warns_about_permanent_deletion_before_approval_even_when_quiet() {
     let repo = Repository::new();
     let target = repo.linked("topic", "topic");
-    let mut terminal = Terminal::new();
-    terminal.send(b"n\n\x04");
-    let result = terminal
-        .cli(&repo)
-        .args(["--force", "--quiet", "topic"])
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{result:?}");
-    let transcript = terminal.transcript();
-    let (warning, _) = transcript
-        .split_once("[y/N]")
-        .unwrap_or_else(|| panic!("{transcript}"));
+    let warning = Terminal::decline_first_prompt(&repo, &["--force", "--quiet", "topic"]);
     assert!(
         warning.contains("Git may permanently delete registered worktrees if trash fails")
             && warning.contains("Remove registered worktree 'topic'"),
-        "{transcript}"
+        "{warning}"
     );
     assert!(target.join(".git").is_file());
 }

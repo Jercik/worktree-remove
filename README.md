@@ -131,9 +131,7 @@ worktree-remove .
 
 ## Automation Notes
 
-In CI or non-interactive shells, supply targets without `--interactive`. For a preview on stderr, use `--dry-run` without `--quiet`. Use `--no-interactive` to prevent prompts. Removal without prompts requires `--yes`.
-
-`--yes` approves removal even with uncommitted changes. If trash fails, Git may permanently delete a registered worktree with `--yes` alone when it’s the only target after resolving aliases. Adding `--force` extends this permission to registered worktrees in a batch.
+In CI or non-interactive shells, supply targets without `--interactive`. For a preview on stderr, use `--dry-run` without `--quiet`. Use `--no-interactive` to prevent prompts. Removal without prompts requires `--yes`. Review the [permanent deletion rules](#usage) before enabling it.
 
 ## Agent Rule
 

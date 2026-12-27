@@ -8,22 +8,17 @@ use crate::git::{self, Changes, Repo, Worktree};
 use anyhow::{Context, Result, bail};
 use same_file::Handle;
 
-enum TargetKind {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetKind {
     Registered,
     Unregistered,
     Orphan,
     Symlink,
 }
 
-pub(crate) enum Registration {
-    Registered,
-    Directory,
-    Link,
-}
-
 pub(crate) struct Target {
     pub path: PathBuf,
-    kind: TargetKind,
+    pub kind: TargetKind,
     pub changes: Changes,
     pub name: String,
     pub display: String,
@@ -80,14 +75,14 @@ fn open_parent(path: &Path) -> io::Result<Handle> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Link {
+struct Link {
     path: PathBuf,
     parent: Handle,
     handle: Handle,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Entry {
+enum Entry {
     Symlink(Link),
     Other(Handle),
 }
@@ -119,12 +114,8 @@ fn entry_identity(path: &Path) -> Result<Option<Entry>> {
 }
 
 impl Target {
-    pub(crate) fn registration(&self) -> Registration {
-        match self.kind {
-            TargetKind::Registered => Registration::Registered,
-            TargetKind::Symlink => Registration::Link,
-            TargetKind::Unregistered | TargetKind::Orphan => Registration::Directory,
-        }
+    pub(crate) fn registered(&self) -> bool {
+        self.kind == TargetKind::Registered
     }
 
     pub(crate) fn status(&self) -> &'static str {
@@ -136,14 +127,14 @@ impl Target {
         }
     }
 
-    pub(crate) fn verify_entry(&self) -> Result<Option<&Entry>> {
+    pub(crate) fn verify_entry(&self) -> Result<bool> {
         self.verify_identity(entry_identity(&self.path)?.as_ref())
     }
 
-    fn verify_identity(&self, current: Option<&Entry>) -> Result<Option<&Entry>> {
+    fn verify_identity(&self, current: Option<&Entry>) -> Result<bool> {
         match (current, self.entry.as_ref()) {
-            (None, _) => Ok(None),
-            (Some(current), Some(original)) if current == original => Ok(Some(original)),
+            (None, _) => Ok(false),
+            (Some(current), Some(original)) if current == original => Ok(true),
             (Some(_), _) => bail!(
                 "Directory entry '{}' changed since selection; refusing removal.",
                 self.path.display()
@@ -472,7 +463,7 @@ fn redirects(repo: &Repo) -> Result<Vec<Redirect<'_>>> {
         let recorded = &registration.path;
         let physical = match dunce::canonicalize(recorded) {
             Ok(physical) => physical,
-            Err(error) if unresolved_parent(&error) => continue,
+            Err(error) if is_unresolvable(&error) => continue,
             Err(error) => {
                 return Err(error).with_context(|| {
                     format!(
@@ -502,7 +493,7 @@ fn path_dependencies<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<Ve
                         Ok(physical) if physical.parent().is_none() => {}
                         Ok(physical) => found.push(Redirect { recorded, physical }),
                         Err(error)
-                            if unresolved_parent(&error)
+                            if is_unresolvable(&error)
                                 || error.kind() == ErrorKind::PermissionDenied => {}
                         Err(error) => {
                             return Err(error)
@@ -515,7 +506,7 @@ fn path_dependencies<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<Ve
                     Ok(meta) if meta.is_symlink() => {}
                     Ok(_) => continue,
                     Err(error)
-                        if unresolved_parent(&error)
+                        if is_unresolvable(&error)
                             || error.kind() == ErrorKind::PermissionDenied =>
                     {
                         continue;
@@ -549,10 +540,7 @@ impl Entry {
     }
 }
 
-pub(crate) fn verify_git_location<'a>(
-    git: &git::Git,
-    targets: impl Iterator<Item = &'a Target>,
-) -> Result<()> {
+pub(crate) fn verify_git_location(git: &git::Git, targets: &[Target]) -> Result<()> {
     let paths = git.executable_paths()?;
     let endpoints = paths.each_ref().map(PathBuf::as_path);
     let dependencies = path_dependencies(endpoints)?;
@@ -731,15 +719,11 @@ fn below_root_advice(repo: &Repo, tree: &Worktree, directory: &Path) -> Result<S
     Ok(advice)
 }
 
-pub(crate) fn verify_registrations<'a>(
-    repo: &Repo,
-    cwd: &Path,
-    targets: impl IntoIterator<Item = &'a Target>,
-) -> Result<()> {
+pub(crate) fn verify_registrations(repo: &Repo, cwd: &Path, targets: &[Target]) -> Result<()> {
     check_registrations(repo, &repo.git.repo_at(cwd)?, targets)
 }
 
-fn unresolved_parent(error: &io::Error) -> bool {
+fn is_unresolvable(error: &io::Error) -> bool {
     #[cfg(unix)]
     if error.raw_os_error() == Some(nix::libc::ELOOP) {
         return true;
@@ -754,7 +738,7 @@ fn same_parent(left: &Path, right: &Path) -> Result<bool> {
     let other = match fs::metadata(right) {
         Ok(metadata) if metadata.is_dir() => metadata,
         Ok(_) => return Ok(false),
-        Err(error) if unresolved_parent(&error) => return Ok(false),
+        Err(error) if is_unresolvable(&error) => return Ok(false),
         Err(error) => {
             return Err(error).with_context(|| format!("Cannot inspect '{}'", right.display()));
         }
@@ -790,7 +774,7 @@ impl Link {
         match fs::symlink_metadata(&sibling) {
             Ok(metadata) if metadata.is_symlink() => {}
             Ok(_) => return Ok(false),
-            Err(error) if unresolved_parent(&error) => return Ok(false),
+            Err(error) if is_unresolvable(&error) => return Ok(false),
             Err(error) => {
                 return Err(error)
                     .with_context(|| format!("Cannot inspect '{}'", sibling.display()));
@@ -804,6 +788,17 @@ impl Link {
             return Ok(false);
         }
         self.names_alias(other)
+    }
+
+    fn already_selected(&self, targets: &[Target]) -> Result<bool> {
+        for target in targets {
+            if let Some(Entry::Symlink(previous)) = &target.entry
+                && self.same_link(previous)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn same_link(&self, other: &Self) -> Result<bool> {
@@ -853,11 +848,7 @@ impl Link {
     }
 }
 
-fn check_registrations<'a>(
-    before: &Repo,
-    after: &Repo,
-    targets: impl IntoIterator<Item = &'a Target>,
-) -> Result<()> {
+fn check_registrations(before: &Repo, after: &Repo, targets: &[Target]) -> Result<()> {
     if path_key(&before.main) != path_key(&after.main)
         || path_key(before.common()) != path_key(after.common())
     {
@@ -882,7 +873,7 @@ pub(crate) fn resolve(repo: &Repo, cwd: &Path, inputs: &[OsString]) -> Result<Ve
     let mut safety = SafetyCheck::new(repo);
     let mut targets: Vec<Target> = Vec::new();
     let mut seen = HashSet::new();
-    'input: for arg in inputs {
+    for arg in inputs {
         let input = if is_path(arg) {
             arg.as_os_str()
         } else {
@@ -902,17 +893,13 @@ pub(crate) fn resolve(repo: &Repo, cwd: &Path, inputs: &[OsString]) -> Result<Ve
         }
         let (tree, entry) = safety.inspect(&path)?.require_safe()?;
         let existed = entry.is_some();
+        if let Some(Entry::Symlink(link)) = &entry
+            && link.already_selected(&targets)?
+        {
+            continue;
+        }
         let kind = match (tree, &entry, explicit) {
-            (_, Some(Entry::Symlink(link)), _) => {
-                for target in &targets {
-                    if let Some(Entry::Symlink(previous)) = &target.entry
-                        && link.same_link(previous)?
-                    {
-                        continue 'input;
-                    }
-                }
-                TargetKind::Symlink
-            }
+            (_, Some(Entry::Symlink(_)), _) => TargetKind::Symlink,
             (Some(_), _, _) => TargetKind::Registered,
             (None, _, true) => TargetKind::Unregistered,
             (None, _, false) => TargetKind::Orphan,
@@ -1190,9 +1177,9 @@ mod tests {
         let dir = root.path().join("feature");
         fs::create_dir(&dir).unwrap();
         let target = resolve_one(&repo, "../feature").unwrap();
-        assert!(target.verify_entry().unwrap().is_some());
+        assert!(target.verify_entry().unwrap());
         fs::rename(&dir, root.path().join("moved")).unwrap();
-        assert!(target.verify_entry().unwrap().is_none());
+        assert!(!target.verify_entry().unwrap());
         fs::create_dir(&dir).unwrap();
         assert!(
             target
@@ -1233,7 +1220,7 @@ mod tests {
         let shortcut = root.path().join("shortcut");
         symlink(&directory, &shortcut).unwrap();
         let target = resolve_one(&repo, "../shortcut").unwrap();
-        assert!(target.verify_entry().unwrap().is_some());
+        assert!(target.verify_entry().unwrap());
         fs::remove_file(&shortcut).unwrap();
         symlink(&directory, &shortcut).unwrap();
         assert!(
