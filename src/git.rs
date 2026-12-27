@@ -32,7 +32,6 @@ impl Worktree {
 #[derive(Debug, Clone)]
 pub(crate) struct Git {
     launcher: PathBuf,
-    resolved: PathBuf,
 }
 
 #[derive(Debug)]
@@ -84,16 +83,19 @@ impl Git {
         let launcher = dunce::canonicalize(parent)
             .with_context(|| format!("Could not resolve Git directory '{}'", parent.display()))?
             .join(filename);
-        let resolved = dunce::canonicalize(&launcher).with_context(|| {
-            format!("Could not resolve Git executable '{}'", launcher.display())
-        })?;
         run(Command::new(&launcher).arg("--version"))
             .with_context(|| format!("Could not run '{}' --version", launcher.display()))?;
-        Ok(Self { launcher, resolved })
+        Ok(Self { launcher })
     }
 
-    pub(crate) fn executable_paths(&self) -> [&Path; 2] {
-        [&self.launcher, &self.resolved]
+    pub(crate) fn executable_paths(&self) -> Result<[PathBuf; 2]> {
+        let resolved = dunce::canonicalize(&self.launcher).with_context(|| {
+            format!(
+                "Could not resolve Git executable '{}'",
+                self.launcher.display()
+            )
+        })?;
+        Ok([self.launcher.clone(), resolved])
     }
 
     fn at(&self, directory: &Path) -> Command {

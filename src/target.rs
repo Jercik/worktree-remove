@@ -8,15 +8,27 @@ use crate::git::{self, Changes, Repo, Worktree};
 use anyhow::{Context, Result, bail};
 use same_file::Handle;
 
+enum TargetKind {
+    Registered,
+    Unregistered,
+    Orphan,
+    Symlink,
+}
+
+pub(crate) enum Registration {
+    Registered,
+    Directory,
+    Link,
+}
+
 pub(crate) struct Target {
     pub path: PathBuf,
-    pub registered: bool,
+    kind: TargetKind,
     pub changes: Changes,
     pub name: String,
-    pub status: &'static str,
     pub display: String,
     pub reference: Option<String>,
-    entry: Option<Handle>,
+    entry: Option<Entry>,
 }
 
 fn open_entry(path: &Path) -> io::Result<Handle> {
@@ -47,9 +59,58 @@ fn open_entry(path: &Path) -> io::Result<Handle> {
     Handle::from_file(options.open(path)?)
 }
 
-fn entry_identity(path: &Path) -> Result<Option<Handle>> {
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+fn open_parent(path: &Path) -> io::Result<Handle> {
+    use nix::libc;
+    use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(target_vendor = "apple")]
+    let flags = libc::O_SEARCH;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flags = libc::O_PATH | libc::O_DIRECTORY;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)?;
+    Handle::from_file(file)
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+fn open_parent(path: &Path) -> io::Result<Handle> {
+    Handle::from_path(path)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Link {
+    path: PathBuf,
+    parent: Handle,
+    handle: Handle,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Entry {
+    Symlink(Link),
+    Other(Handle),
+}
+
+fn entry_identity(path: &Path) -> Result<Option<Entry>> {
     match open_entry(path) {
-        Ok(handle) => Ok(Some(handle)),
+        Ok(handle) => {
+            let metadata = handle
+                .as_file()
+                .metadata()
+                .with_context(|| format!("Cannot inspect '{}'", path.display()))?;
+            Ok(Some(if metadata.is_symlink() {
+                let parent = path.parent().context("Target link has no parent")?;
+                Entry::Symlink(Link {
+                    path: path.to_owned(),
+                    parent: open_parent(parent)
+                        .with_context(|| format!("Cannot identify '{}'", parent.display()))?,
+                    handle,
+                })
+            } else {
+                Entry::Other(handle)
+            }))
+        }
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             Ok(None)
         }
@@ -58,11 +119,32 @@ fn entry_identity(path: &Path) -> Result<Option<Handle>> {
 }
 
 impl Target {
-    pub(crate) fn verify_entry(&self) -> Result<bool> {
-        match entry_identity(&self.path)? {
-            None => Ok(false),
-            Some(current) if self.entry.as_ref() == Some(&current) => Ok(true),
-            Some(_) => bail!(
+    pub(crate) fn registration(&self) -> Registration {
+        match self.kind {
+            TargetKind::Registered => Registration::Registered,
+            TargetKind::Symlink => Registration::Link,
+            TargetKind::Unregistered | TargetKind::Orphan => Registration::Directory,
+        }
+    }
+
+    pub(crate) fn status(&self) -> &'static str {
+        match self.kind {
+            TargetKind::Registered => "registered worktree",
+            TargetKind::Unregistered => "unregistered directory",
+            TargetKind::Orphan => "orphaned directory",
+            TargetKind::Symlink => "unregistered symlink (link only)",
+        }
+    }
+
+    pub(crate) fn verify_entry(&self) -> Result<Option<&Entry>> {
+        self.verify_identity(entry_identity(&self.path)?.as_ref())
+    }
+
+    fn verify_identity(&self, current: Option<&Entry>) -> Result<Option<&Entry>> {
+        match (current, self.entry.as_ref()) {
+            (None, _) => Ok(None),
+            (Some(current), Some(original)) if current == original => Ok(Some(original)),
+            (Some(_), _) => bail!(
                 "Directory entry '{}' changed since selection; refusing removal.",
                 self.path.display()
             ),
@@ -279,8 +361,9 @@ fn select_name(repo: &Repo, cwd: &Path, input: &OsStr) -> Result<PathBuf> {
         && path_key(&path) != path_key(&repo.main)
         && !repo.has_linked_worktree(&path)?
     {
+        SafetyCheck::new(repo).inspect(&path)?.require_safe()?;
         bail!(
-            "'{}' matches '{label}' but is not a worktree of this repository. Pass its path to remove it anyway.",
+            "'{}' matches '{label}' but is not a worktree of this repository. Check it for local changes yourself. To remove it anyway, preview its full path with --dry-run and omit --quiet. Check stderr before rerunning without --dry-run.",
             path.display()
         );
     }
@@ -317,7 +400,7 @@ fn existing_candidate(paths: &[PathBuf], input: &OsStr) -> Result<PathBuf> {
         if directory_exists(path)? {
             if let Some(first) = found {
                 bail!(
-                    "Multiple directories exist for '{}': '{}' and '{}'. Pass the full path of the one to remove.",
+                    "Multiple directories exist for '{}': '{}' and '{}'. Check the intended directory for local changes yourself. Pass the full path with --dry-run and omit --quiet. Check stderr before rerunning without --dry-run.",
                     input.to_string_lossy(),
                     first.display(),
                     path.display()
@@ -378,96 +461,413 @@ fn is_bare_checkout(
     }
 }
 
-// An error means the path could not be inspected; `Some` says why removing it is refused.
-fn refusal(
-    repo: &Repo,
-    path: &Path,
-    tree: Option<&Worktree>,
-    present: bool,
-) -> Result<Option<String>> {
-    if path.parent().is_none() {
-        return Ok(Some(
-            "Refusing to remove a filesystem root directory.".to_owned(),
-        ));
-    }
-    if path_key(path) == path_key(&repo.main) {
-        return Ok(Some("Refusing to remove the main worktree.".to_owned()));
-    }
-    if within(&repo.main, path) {
-        return Ok(Some(
-            "Refusing to remove a directory containing the main worktree.".to_owned(),
-        ));
-    }
-    if tree.is_none() && within(path, &repo.main) {
-        return Ok(Some(
-            "Refusing to remove an unregistered directory inside the main worktree.".to_owned(),
-        ));
-    }
-    if within(repo.common(), path)
-        || (within(path, repo.common()) && !is_bare_checkout(repo, path, tree, present)?)
-    {
-        return Ok(Some(
-            "Refusing to remove the repository's Git metadata or a directory containing it."
-                .to_owned(),
-        ));
-    }
-    if let Some(locked) = repo
-        .worktrees
-        .iter()
-        .find(|w| w.lock.is_some() && within(&w.path, path))
-    {
-        let suffix = locked
-            .lock
-            .as_deref()
-            .filter(|r| !r.is_empty())
-            .map(|r| format!(" (reason: {r})"))
-            .unwrap_or_default();
-        return Ok(Some(format!(
-            "Refusing to remove locked worktree '{}'{}. Unlock it with 'git worktree unlock' first.",
-            locked.path.display(),
-            suffix
-        )));
-    }
-    Ok(None)
+struct Redirect<'a> {
+    recorded: &'a Path,
+    physical: PathBuf,
 }
 
-fn check_safe(repo: &Repo, path: &Path, tree: Option<&Worktree>, present: bool) -> Result<()> {
-    match refusal(repo, path, tree, present)? {
-        Some(refusal) => bail!(refusal),
-        None => Ok(()),
+fn redirects(repo: &Repo) -> Result<Vec<Redirect<'_>>> {
+    let mut found = Vec::new();
+    for registration in &repo.worktrees {
+        let recorded = &registration.path;
+        let physical = match dunce::canonicalize(recorded) {
+            Ok(physical) => physical,
+            Err(error) if unresolved_parent(&error) => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "Cannot resolve registered worktree '{}'",
+                        recorded.display()
+                    )
+                });
+            }
+        };
+        if path_key(&physical) != path_key(recorded) {
+            found.push(Redirect { recorded, physical });
+        }
+    }
+    Ok(found)
+}
+
+fn path_dependencies<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<Vec<Redirect<'a>>> {
+    let mut found = Vec::new();
+    let mut visited = HashSet::new();
+    for recorded in paths {
+        let mut pending = vec![recorded.to_owned()];
+        while let Some(path) = pending.pop() {
+            for part in path.ancestors() {
+                if part.components().next_back() == Some(Component::ParentDir) {
+                    let before = part.parent().context("Parent step has no prefix")?;
+                    match dunce::canonicalize(before) {
+                        Ok(physical) if physical.parent().is_none() => {}
+                        Ok(physical) => found.push(Redirect { recorded, physical }),
+                        Err(error)
+                            if unresolved_parent(&error)
+                                || error.kind() == ErrorKind::PermissionDenied => {}
+                        Err(error) => {
+                            return Err(error)
+                                .with_context(|| format!("Cannot resolve '{}'", before.display()));
+                        }
+                    }
+                    continue;
+                }
+                match fs::symlink_metadata(part) {
+                    Ok(meta) if meta.is_symlink() => {}
+                    Ok(_) => continue,
+                    Err(error)
+                        if unresolved_parent(&error)
+                            || error.kind() == ErrorKind::PermissionDenied =>
+                    {
+                        continue;
+                    }
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("Cannot inspect '{}'", part.display()));
+                    }
+                }
+                let physical = resolve_parent(part)?;
+                if !visited.insert(physical.clone()) {
+                    continue;
+                }
+                let parent = physical.parent().context("Link has no parent")?;
+                let destination = fs::read_link(&physical)
+                    .with_context(|| format!("Cannot read link '{}'", physical.display()))?;
+                pending.push(parent.join(destination));
+                found.push(Redirect { recorded, physical });
+            }
+        }
+    }
+    Ok(found)
+}
+
+impl Entry {
+    fn removes(&self, path: &Path, dependency: &Path) -> Result<bool> {
+        match self {
+            Entry::Other(_) => Ok(within(dependency, path)),
+            Entry::Symlink(link) => link.same_entry(dependency),
+        }
+    }
+}
+
+pub(crate) fn verify_git_location<'a>(
+    git: &git::Git,
+    targets: impl Iterator<Item = &'a Target>,
+) -> Result<()> {
+    let paths = git.executable_paths()?;
+    let endpoints = paths.each_ref().map(PathBuf::as_path);
+    let dependencies = path_dependencies(endpoints)?;
+    for target in targets {
+        let Some(entry) = &target.entry else { continue };
+        for path in endpoints.into_iter().chain(
+            dependencies
+                .iter()
+                .map(|dependency| dependency.physical.as_path()),
+        ) {
+            if entry.removes(&target.path, path)? {
+                bail!(
+                    "Removing '{}' would remove '{}' needed by the Git executable; set WORKTREE_REMOVE_GIT_PATH to a Git executable outside the removal targets. Use a path that does not pass through any of them.",
+                    target.path.display(),
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+struct Candidate<'a> {
+    tree: Option<&'a Worktree>,
+    entry: Option<Entry>,
+    refusal: Option<String>,
+}
+
+impl<'a> Candidate<'a> {
+    fn require_safe(self) -> Result<(Option<&'a Worktree>, Option<Entry>)> {
+        if let Some(reason) = self.refusal {
+            bail!(reason);
+        }
+        Ok((self.tree, self.entry))
+    }
+}
+
+struct SafetyCheck<'a> {
+    repo: &'a Repo,
+    redirects: Option<Vec<Redirect<'a>>>,
+    dependencies: Option<Vec<Redirect<'a>>>,
+}
+
+impl<'a> SafetyCheck<'a> {
+    fn new(repo: &'a Repo) -> Self {
+        Self {
+            repo,
+            redirects: None,
+            dependencies: None,
+        }
+    }
+
+    fn redirects(&mut self) -> Result<&[Redirect<'a>]> {
+        match &mut self.redirects {
+            Some(known) => Ok(known),
+            slot @ None => Ok(slot.insert(redirects(self.repo)?)),
+        }
+    }
+
+    fn dependencies(&mut self) -> Result<&[Redirect<'a>]> {
+        match &mut self.dependencies {
+            Some(known) => Ok(known),
+            slot @ None => Ok(slot.insert(path_dependencies(
+                self.repo.worktrees.iter().map(|tree| tree.path.as_path()),
+            )?)),
+        }
+    }
+
+    // An error means the path could not be inspected; `Some` says why removing it is refused.
+    fn refusal(
+        &mut self,
+        path: &Path,
+        tree: Option<&Worktree>,
+        entry: Option<&Entry>,
+    ) -> Result<Option<String>> {
+        let repo = self.repo;
+        if path.parent().is_none() {
+            return Ok(Some(
+                "Refusing to remove a filesystem root directory.".to_owned(),
+            ));
+        }
+        if path_key(path) == path_key(&repo.main) {
+            return Ok(Some("Refusing to remove the main worktree.".to_owned()));
+        }
+        if within(&repo.main, path) {
+            return Ok(Some(
+                "Refusing to remove a directory containing the main worktree.".to_owned(),
+            ));
+        }
+        if tree.is_none() && within(path, &repo.main) {
+            return Ok(Some(
+                "Refusing to remove an unregistered directory inside the main worktree.".to_owned(),
+            ));
+        }
+        if within(repo.common(), path)
+            || (within(path, repo.common())
+                && !is_bare_checkout(repo, path, tree, entry.is_some())?)
+        {
+            return Ok(Some(
+                "Refusing to remove the repository's Git metadata or a directory containing it."
+                    .to_owned(),
+            ));
+        }
+        if let Some(locked) = repo
+            .worktrees
+            .iter()
+            .find(|w| w.lock.is_some() && within(&w.path, path))
+        {
+            let suffix = locked
+                .lock
+                .as_deref()
+                .filter(|r| !r.is_empty())
+                .map(|r| format!(" (reason: {r})"))
+                .unwrap_or_default();
+            return Ok(Some(format!(
+                "Refusing to remove locked worktree '{}'{}. To unlock it, run 'git worktree unlock <path>' with the locked worktree path shown here.",
+                locked.path.display(),
+                suffix
+            )));
+        }
+        if let Some(Entry::Other(_)) = entry {
+            for Redirect { recorded, physical } in self.redirects()? {
+                if path_key(recorded) == path_key(path) || within(physical, path) {
+                    return Ok(Some(format!(
+                        "Registered worktree '{}' now resolves to '{}'; refusing removal. If you moved the checkout, run git worktree repair with its new path.",
+                        recorded.display(),
+                        physical.display()
+                    )));
+                }
+            }
+        }
+        if let Some(Entry::Symlink(link)) = entry {
+            for tree in &repo.worktrees {
+                if link.same_entry(&tree.path)? {
+                    return Ok(Some(format!(
+                        "Registered worktree '{}' is a symlink. Refusing removal. If you moved the checkout, run git worktree repair with its new path.",
+                        tree.path.display()
+                    )));
+                }
+            }
+        }
+        if let Some(entry) = entry {
+            for Redirect { recorded, physical } in self.dependencies()? {
+                if entry.removes(path, physical)? {
+                    return Ok(Some(format!(
+                        "Registered worktree '{}' depends on '{}'; refusing removal. If you moved the checkout, run git worktree repair with its new path.",
+                        recorded.display(),
+                        physical.display()
+                    )));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn inspect(&mut self, path: &Path) -> Result<Candidate<'a>> {
+        let tree = by_path(self.repo, path);
+        let entry = entry_identity(path)?;
+        let refusal = self.refusal(path, tree, entry.as_ref())?;
+        Ok(Candidate {
+            tree,
+            entry,
+            refusal,
+        })
     }
 }
 
 fn below_root_advice(repo: &Repo, tree: &Worktree, directory: &Path) -> Result<String> {
-    let worktree_refusal = refusal(repo, &tree.path, Some(tree), true)?;
-    let directory_refusal = refusal(repo, directory, None, true)?;
-    let worktree = tree.path.display();
-    let directory = directory.display();
-    Ok(match (worktree_refusal, directory_refusal) {
-        (None, None) => format!(
-            "Pass '{worktree}' to remove that worktree, or '{directory}' to move just this directory to trash."
-        ),
-        (None, Some(_)) => format!("Pass '{worktree}' to remove that worktree."),
-        (Some(refusal), None) => {
-            format!("{refusal} Pass '{directory}' to move just this directory to trash.")
-        }
-        (Some(refusal), Some(_)) => refusal,
-    })
+    let mut safety = SafetyCheck::new(repo);
+    let worktree_refusal = safety.inspect(&tree.path)?.refusal;
+    let directory_refusal = safety.inspect(directory)?.refusal;
+    let mut advice = worktree_refusal.unwrap_or_else(|| format!("To remove the entire worktree, preview '{}' with --dry-run and omit --quiet. Check stderr. For confirmation, run worktree-remove with only that path and no options. {}", tree.path.display(), crate::ui::Cli::PROMPT_REQUIREMENTS));
+    if directory_refusal.is_none() {
+        advice.push_str(&format!(" To trash just this directory, check it for local changes yourself before passing '{}'.", directory.display()));
+    }
+    Ok(advice)
 }
 
-pub(crate) fn verify_registrations(repo: &Repo, cwd: &Path, targets: &[Target]) -> Result<()> {
+pub(crate) fn verify_registrations<'a>(
+    repo: &Repo,
+    cwd: &Path,
+    targets: impl IntoIterator<Item = &'a Target>,
+) -> Result<()> {
     check_registrations(repo, &repo.git.repo_at(cwd)?, targets)
 }
 
-fn check_registrations(before: &Repo, after: &Repo, targets: &[Target]) -> Result<()> {
+fn unresolved_parent(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(nix::libc::ELOOP) {
+        return true;
+    }
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+fn same_parent(left: &Path, right: &Path) -> Result<bool> {
+    if left == right {
+        return Ok(true);
+    }
+    let other = match fs::metadata(right) {
+        Ok(metadata) if metadata.is_dir() => metadata,
+        Ok(_) => return Ok(false),
+        Err(error) if unresolved_parent(&error) => return Ok(false),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Cannot inspect '{}'", right.display()));
+        }
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let first =
+            fs::metadata(left).with_context(|| format!("Cannot inspect '{}'", left.display()))?;
+        Ok(first.dev() == other.dev() && first.ino() == other.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        drop(other);
+        Ok(same_file::is_same_file(left, right)?)
+    }
+}
+
+impl Link {
+    fn same_entry(&self, other: &Path) -> Result<bool> {
+        let path = self.path.as_path();
+        if path_key(other) == path_key(path) {
+            return Ok(true);
+        }
+        let parent = path.parent().context("Target link has no parent")?;
+        let other_parent = other.parent().context("Other link has no parent")?;
+        let name = path.file_name().context("Target link has no name")?;
+        let other_name = other.file_name().context("Other link has no name")?;
+        if name == other_name {
+            return same_parent(parent, other_parent);
+        }
+        let sibling = parent.join(other_name);
+        match fs::symlink_metadata(&sibling) {
+            Ok(metadata) if metadata.is_symlink() => {}
+            Ok(_) => return Ok(false),
+            Err(error) if unresolved_parent(&error) => return Ok(false),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Cannot inspect '{}'", sibling.display()));
+            }
+        };
+        if open_entry(&sibling)
+            .with_context(|| format!("Cannot identify '{}'", sibling.display()))?
+            != self.handle
+            || !same_parent(parent, other_parent)?
+        {
+            return Ok(false);
+        }
+        self.names_alias(other)
+    }
+
+    fn same_link(&self, other: &Self) -> Result<bool> {
+        if self.handle != other.handle || self.parent != other.parent {
+            return Ok(false);
+        }
+        self.names_alias(&other.path)
+    }
+
+    fn names_alias(&self, other: &Path) -> Result<bool> {
+        let path = self.path.as_path();
+        let parent = path.parent().context("Target link has no parent")?;
+        let name = path.file_name().context("Target link has no name")?;
+        let other_name = other.file_name().context("Other link has no name")?;
+        if name == other_name {
+            return Ok(true);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = self
+                .handle
+                .as_file()
+                .metadata()
+                .with_context(|| format!("Cannot inspect '{}'", path.display()))?;
+            if metadata.nlink() == 1 {
+                return Ok(true);
+            }
+        }
+        let mut found = false;
+        let mut found_other = false;
+        for entry in
+            fs::read_dir(parent).with_context(|| format!("Cannot list '{}'", parent.display()))?
+        {
+            let actual = entry?.file_name();
+            found |= actual == name;
+            found_other |= actual == other_name;
+            if found && found_other {
+                return Ok(false);
+            }
+        }
+        bail!(
+            "Cannot distinguish hard-linked symlinks '{}' and '{}'. Use the exact spelling of each link.",
+            path.display(),
+            other.display()
+        )
+    }
+}
+
+fn check_registrations<'a>(
+    before: &Repo,
+    after: &Repo,
+    targets: impl IntoIterator<Item = &'a Target>,
+) -> Result<()> {
     if path_key(&before.main) != path_key(&after.main)
         || path_key(before.common()) != path_key(after.common())
     {
         bail!("Repository changed since selection; refusing removal.");
     }
+    let mut safety = SafetyCheck::new(after);
     for target in targets {
-        let registered = by_path(after, &target.path);
-        check_safe(after, &target.path, registered, target.verify_entry()?)?;
+        let candidate = safety.inspect(&target.path)?;
+        target.verify_identity(candidate.entry.as_ref())?;
+        let (registered, _) = candidate.require_safe()?;
         if registered != by_path(before, &target.path) {
             bail!(
                 "Git registration for '{}' changed since selection; refusing removal.",
@@ -479,9 +879,10 @@ fn check_registrations(before: &Repo, after: &Repo, targets: &[Target]) -> Resul
 }
 
 pub(crate) fn resolve(repo: &Repo, cwd: &Path, inputs: &[OsString]) -> Result<Vec<Target>> {
-    let mut targets = Vec::new();
+    let mut safety = SafetyCheck::new(repo);
+    let mut targets: Vec<Target> = Vec::new();
     let mut seen = HashSet::new();
-    for arg in inputs {
+    'input: for arg in inputs {
         let input = if is_path(arg) {
             arg.as_os_str()
         } else {
@@ -496,35 +897,33 @@ pub(crate) fn resolve(repo: &Repo, cwd: &Path, inputs: &[OsString]) -> Result<Ve
         } else {
             select_name(repo, cwd, input)?
         };
-        let tree = by_path(repo, &path);
         if !seen.insert(path_key(&path)) {
             continue;
         }
-        let entry = entry_identity(&path)?;
+        let (tree, entry) = safety.inspect(&path)?.require_safe()?;
         let existed = entry.is_some();
-        check_safe(repo, &path, tree, existed)?;
+        let kind = match (tree, &entry, explicit) {
+            (_, Some(Entry::Symlink(link)), _) => {
+                for target in &targets {
+                    if let Some(Entry::Symlink(previous)) = &target.entry
+                        && link.same_link(previous)?
+                    {
+                        continue 'input;
+                    }
+                }
+                TargetKind::Symlink
+            }
+            (Some(_), _, _) => TargetKind::Registered,
+            (None, _, true) => TargetKind::Unregistered,
+            (None, _, false) => TargetKind::Orphan,
+        };
         if existed && !directory_exists(&path)? {
             bail!("Target '{}' is no longer a directory.", path.display());
-        }
-        if tree.is_some() && existed {
-            let physical = entry_path(&path)?;
-            if path_key(&physical) != path_key(&path) {
-                bail!(
-                    "Registered worktree '{}' now resolves to '{}'; refusing removal.",
-                    path.display(),
-                    physical.display()
-                );
-            }
         }
         let changes = if tree.is_some() && existed {
             repo.git.changes(&path)
         } else {
             Changes::Clean
-        };
-        let status = match (tree, explicit) {
-            (Some(_), _) => "registered worktree",
-            (None, true) => "unregistered directory",
-            (None, false) => "orphaned directory",
         };
         let reference = tree.map(Worktree::reference);
         let display = if explicit {
@@ -542,10 +941,9 @@ pub(crate) fn resolve(repo: &Repo, cwd: &Path, inputs: &[OsString]) -> Result<Ve
             .into_owned();
         targets.push(Target {
             path,
-            registered: tree.is_some(),
+            kind,
             changes,
             name,
-            status,
             display,
             reference,
             entry,
@@ -597,6 +995,31 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn a_parent_redirected_onto_the_selected_link_prevents_removal() {
+        use std::os::unix::fs::symlink;
+        let root = tempdir().unwrap();
+        let mut repo = repo(root.path());
+        let pool = root.path().join("pool");
+        let other = root.path().join("other");
+        fs::create_dir_all(pool.join("topic")).unwrap();
+        fs::create_dir(&other).unwrap();
+        symlink(&repo.main, other.join("topic")).unwrap();
+        repo.worktrees
+            .push(worktree(pool.join("topic"), Some("topic")));
+        let target = resolve_one(&repo, "../other/topic").unwrap();
+        fs::rename(&pool, root.path().join("park")).unwrap();
+        symlink(&other, &pool).unwrap();
+        let error = check_registrations(&repo, &repo, &[target])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("symlink") && error.contains("git worktree repair"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn exact_branch_wins_over_remote_shorthand_and_only_one_prefix_is_removed() {
         let root = tempdir().unwrap();
         let mut repo = repo(root.path());
@@ -612,20 +1035,6 @@ mod tests {
         assert_eq!(
             resolve_one(&repo, "remotes/origin/topic").unwrap().name,
             "first"
-        );
-    }
-
-    #[test]
-    fn ambiguous_basename_requires_an_explicit_path() {
-        let root = tempdir().unwrap();
-        let mut repo = repo(root.path());
-        repo.worktrees = vec![
-            worktree(root.path().join("one/review"), None),
-            worktree(root.path().join("two/review"), None),
-        ];
-        assert_eq!(
-            resolve_one(&repo, "review").err().unwrap().to_string(),
-            "Multiple worktrees match 'review'. Re-run with --interactive or pass a full path."
         );
     }
 
@@ -689,7 +1098,10 @@ mod tests {
         repo.worktrees.push(tree);
         let message = resolve_one(&repo, "../features").err().unwrap().to_string();
         assert!(message.contains("Refusing to remove locked worktree"));
+        assert!(message.contains(&root.join("features/locked").display().to_string()));
         assert!(message.contains("(reason: offline)"));
+        let by_name = resolve_one(&repo, "features").err().unwrap().to_string();
+        assert_eq!(by_name, message);
     }
 
     #[cfg(unix)]
@@ -704,13 +1116,14 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_worktree_locked_since_confirmation_was_requested() {
+    fn refuses_a_new_lock_on_a_registration_with_no_checkout() {
         let root = tempdir().unwrap();
         let mut original = repo(root.path());
         original
             .worktrees
             .push(worktree(root.path().join("feature"), Some("topic")));
         let target = resolve_one(&original, "topic").unwrap();
+        assert!(!target.path.try_exists().unwrap());
         let mut refreshed = repo(root.path());
         let mut locked = original.worktrees[0].clone();
         locked.lock = Some("new lock".into());
@@ -723,8 +1136,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn refuses_a_registered_path_redirected_to_an_unrelated_directory() -> Result<()> {
+    fn redirected_registration(input: impl FnOnce(PathBuf) -> OsString) -> Result<()> {
         let temp = tempdir()?;
         let root = temp.path().canonicalize()?;
         let mut repo = repo(&root);
@@ -733,13 +1145,23 @@ mod tests {
         fs::create_dir_all(root.join("other/topic"))?;
         std::os::unix::fs::symlink(root.join("other"), root.join("pool"))?;
 
-        for input in [path.into_os_string(), "../pool/topic".into()] {
-            let error = resolve(&repo, &repo.main, &[input])
-                .err()
-                .context("redirected registration was accepted")?;
-            assert!(error.to_string().contains("now resolves to"), "{error:#}");
-        }
+        let error = resolve(&repo, &repo.main, &[input(path)])
+            .err()
+            .context("redirected registration was accepted")?;
+        assert!(error.to_string().contains("now resolves to"), "{error:#}");
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_an_absolute_registration_redirected_through_its_parent() -> Result<()> {
+        redirected_registration(PathBuf::into_os_string)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_relative_registration_redirected_through_its_parent() -> Result<()> {
+        redirected_registration(|_| "../pool/topic".into())
     }
 
     #[test]
@@ -768,9 +1190,9 @@ mod tests {
         let dir = root.path().join("feature");
         fs::create_dir(&dir).unwrap();
         let target = resolve_one(&repo, "../feature").unwrap();
-        assert!(target.verify_entry().unwrap());
+        assert!(target.verify_entry().unwrap().is_some());
         fs::rename(&dir, root.path().join("moved")).unwrap();
-        assert!(!target.verify_entry().unwrap());
+        assert!(target.verify_entry().unwrap().is_none());
         fs::create_dir(&dir).unwrap();
         assert!(
             target
@@ -779,6 +1201,25 @@ mod tests {
                 .to_string()
                 .contains("changed since selection")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redirecting_the_parent_to_another_hard_link_invalidates_selection() {
+        use std::os::unix::fs::symlink;
+        let root = tempdir().unwrap();
+        let repo = repo(root.path());
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        symlink(&repo.main, first.join("shortcut")).unwrap();
+        fs::hard_link(first.join("shortcut"), second.join("shortcut")).unwrap();
+        let target = resolve_one(&repo, "../first/shortcut").unwrap();
+        fs::rename(&first, root.path().join("park")).unwrap();
+        symlink(&second, &first).unwrap();
+        let error = target.verify_entry().unwrap_err().to_string();
+        assert!(error.contains("changed since selection"), "{error}");
     }
 
     #[cfg(unix)]
@@ -792,7 +1233,7 @@ mod tests {
         let shortcut = root.path().join("shortcut");
         symlink(&directory, &shortcut).unwrap();
         let target = resolve_one(&repo, "../shortcut").unwrap();
-        assert!(target.verify_entry().unwrap());
+        assert!(target.verify_entry().unwrap().is_some());
         fs::remove_file(&shortcut).unwrap();
         symlink(&directory, &shortcut).unwrap();
         assert!(

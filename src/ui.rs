@@ -54,7 +54,7 @@ pub(crate) struct Cli {
     #[arg(
         short,
         long,
-        help = "Approve all confirmation prompts. If trash fails, --yes alone allows permanent deletion by Git only when the sole target is a registered worktree. Multiple names for the same worktree count once."
+        help = "Approve all confirmations, even with uncommitted changes or a failed status check. If trash fails, --yes alone allows permanent deletion by Git only when the sole target is a registered worktree. Multiple names for the same worktree count once."
     )]
     pub yes: bool,
     #[arg(
@@ -69,7 +69,7 @@ pub(crate) struct Cli {
     pub verbose: bool,
     #[arg(
         long,
-        help = "Hide progress, notices, warnings and dry-run previews. Use --no-interactive to disable prompts."
+        help = "Hide progress, notices, warnings and dry-run previews. With --force, the final prompt does not report local changes. Preview first with --dry-run without --quiet. Use --no-interactive to disable prompts."
     )]
     pub quiet: bool,
 }
@@ -139,6 +139,9 @@ pub(crate) fn install_interrupt_handler() -> Result<()> {
 }
 
 impl Cli {
+    pub const PROMPT_REQUIREMENTS: &str =
+        "For prompts, use a terminal for stdin and stderr, unset CI and omit --no-interactive.";
+
     pub fn allow_prompt(&self) -> bool {
         !self.no_interactive
             && env::var_os("CI").is_none()
@@ -166,6 +169,19 @@ impl Cli {
                 Confirmation::Declined
             },
         )
+    }
+
+    fn picker_prompt(&self) -> String {
+        let enter = if self.dry_run && self.quiet {
+            "finish without a preview. Omit --quiet to see proposed actions"
+        } else if self.dry_run {
+            "preview"
+        } else if self.yes {
+            "approve removal even with local changes. If trash fails, Git may permanently delete a single selection or, with --force, any selected worktree"
+        } else {
+            "continue"
+        };
+        format!("Select worktrees to remove: ↑/↓ to move, space to toggle, Enter to {enter}")
     }
 
     pub fn select(&self, repo: &Repo, cwd: &Path) -> Result<Vec<OsString>> {
@@ -196,9 +212,7 @@ impl Cli {
             )
         });
         let selector = MultiSelect::new()
-            .with_prompt(
-                "Select worktrees to remove: ↑/↓ to move, space to toggle, Enter to confirm",
-            )
+            .with_prompt(self.picker_prompt())
             .items(labels)
             .max_length(15)
             .report(false);
@@ -246,14 +260,6 @@ impl Cli {
             write_stderr(format_args!("DRY RUN: {message}\n"))
                 .context("Could not display preview")?;
         }
-        Ok(())
-    }
-
-    pub fn announce(&self, message: &str) -> Result<()> {
-        if self.dry_run {
-            return self.preview(message);
-        }
-        self.progress(message);
         Ok(())
     }
 
@@ -361,6 +367,46 @@ fn diagnostic(color: &str, message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_warns_before_enter_can_approve_permanent_deletion() {
+        let prompt = Cli::try_parse_from(["worktree-remove", "-i", "--yes"])
+            .unwrap()
+            .picker_prompt();
+        assert!(
+            prompt.contains("Enter to approve removal even with local changes"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("If trash fails, Git may permanently delete a single selection"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("with --force, any selected worktree"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn picker_previews_even_with_assumed_consent() {
+        let prompt = Cli::try_parse_from(["worktree-remove", "-i", "--yes", "--dry-run"])
+            .unwrap()
+            .picker_prompt();
+        assert!(prompt.contains("Enter to preview"), "{prompt}");
+        assert!(!prompt.contains("approve"), "{prompt}");
+    }
+
+    #[test]
+    fn quiet_dry_run_picker_explains_how_to_see_the_preview() {
+        let prompt = Cli::try_parse_from(["worktree-remove", "-i", "--quiet", "--dry-run"])
+            .unwrap()
+            .picker_prompt();
+        assert!(
+            prompt.contains("Enter to finish without a preview"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Omit --quiet"), "{prompt}");
+    }
 
     #[test]
     fn cursor_failure_does_not_replace_the_selection_failure() {
